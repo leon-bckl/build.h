@@ -6,7 +6,7 @@ This is where this single-header build system comes in. It lets you define your 
 
 This project is inspired by [nob.h](https://github.com/tsoding/nob.h) but aims to abstract away the raw compiler commands, making the build more portable across compilers and operating systems. It is written in C89 to maximize compatibility and has zero external dependencies.
 
-Right now only the compilation on windows is implemented but macOS and Linux will follow. The supported compilers are `msvc`, `clang` and `gcc`.
+Supported platforms are Windows, macOS and Linux. The supported compilers are `msvc`, `clang` and `gcc`. On Windows the build program doesn't need the C runtime (see `NO_CRT`), on macOS and Linux it uses the system's libc and POSIX APIs.
 
 ## Creating a project
 
@@ -38,7 +38,8 @@ The following arguments can be used when calling the compiled build system execu
 - `--profiling` is the same as release but with debug information.
 - `-b<dirname>` specifies the build directory where the artifacts are created. By default it is `./.build`. Each config gets its own subdirectory (`dbg`, `rel`, `prf`), so artifacts of different configs never mix:
   - `<build dir>/<config>/<target>.<ext>` for binaries, import libraries and linker pdbs
-  - `<build dir>/<config>/obj/<target>/<source path>.obj` for object files, where the source path is relative to the target's project directory. `..` segments become `__`, so object files always stay inside the build directory.
+  - `<build dir>/<config>/.obj/<target>/<source path>.obj` (`.o` with clang and gcc) for object files, where the source path is relative to the target's project directory. `..` segments become `__`, so object files always stay inside the build directory.
+- `--install` copies the built targets to their install directory.
 - `--incremental` only compiles the source files that have changed by looking at their last-modified timestamp and comparing it against the compiled object file. Changes in headers are also tracked.
 - `<target>` (without `-`) only builds the target with that name and its dependencies. Multiple targets can be specified.
 
@@ -106,19 +107,20 @@ end_project
 build.h defines platform-specific macros which can be used to control the build. Only the macro for the active platform is defined so it can be checked with `#ifdef`.
 
 Operating system defines:
-- _OS_MACOS_
-- _OS_WINDOWS_
-- _OS_LINUX_
+- `OS_MACOS`
+- `OS_WINDOWS`
+- `OS_LINUX`
+- `OS_POSIX` (macOS and Linux)
 
 Compiler defines:
-- _COMPILER_CLANG_
-- _COMPILER_GCC_
-- _COMPILER_MSVC_
+- `COMPILER_CLANG`
+- `COMPILER_GCC`
+- `COMPILER_MSVC`
 
 Processor architecture defines:
-- _ARCH_X86_
-- _ARCH_X86_64_
-- _ARCH_ARM64_
+- `ARCH_X86`
+- `ARCH_X86_64`
+- `ARCH_ARM64`
 
 Usage:
 ```cpp

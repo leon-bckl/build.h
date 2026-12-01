@@ -15,6 +15,30 @@
 	#error "Unsupported os"
 #endif
 
+#if defined(OS_MACOS) || defined(OS_LINUX)
+	#define OS_POSIX
+#endif
+
+#ifdef OS_POSIX
+	#ifdef OS_LINUX
+		#ifndef _GNU_SOURCE
+			#define _GNU_SOURCE
+		#endif
+	#endif
+	#include <stdio.h> /* rename */
+	#include <stdlib.h>
+	#include <unistd.h>
+	#include <fcntl.h>
+	#include <errno.h>
+	#include <sys/types.h>
+	#include <sys/stat.h>
+	#include <sys/wait.h>
+	#include <signal.h>
+	#ifdef OS_MACOS
+		#include <mach-o/dyld.h>
+	#endif
+#endif
+
 /*
  * Compiler detection
  */
@@ -116,7 +140,11 @@
 #endif
 
 #ifndef MAX_PATH
-	#define MAX_PATH 260
+	#ifdef OS_POSIX
+		#define MAX_PATH 4096
+	#else
+		#define MAX_PATH 260
+	#endif
 #endif
 
 /*
@@ -220,7 +248,8 @@ typedef enum {
 typedef enum {
 	NotLinked,
 	Linking,
-	Linked
+	Linked,
+	LinkFailed /* The link failed or the target can't be linked because it or a dependency didn't build */
 } _linkstate;
 
 typedef struct _target* Target;
@@ -236,6 +265,7 @@ struct _target {
 	_filetime       _lastModified;
 	_bool           _skipBuild;
 	_bool           _needsLink;
+	_bool           _compileFailed;
 	_linkstate      _linkState;
 	int             _linkDependencyCount;
 	Target          _linkDependencies[MAX_TARGET_DEPENDENCIES];
@@ -260,6 +290,9 @@ typedef struct {
 	void*          stdOut; /* Redirected output of a running job, NONE if it writes to the console */
 	const _source* source; /* Source of a compile job, NONE for the other jobs */
 	Target         target; /* Target of a link job, NONE for the other jobs */
+#ifdef OS_POSIX
+	int            pid;
+#endif
 } _job;
 
 typedef struct {
@@ -290,6 +323,7 @@ static char            _g_cwdBuffer[MAX_PATH];
 static str             _g_cwd;
 
 static struct _target  _g_targets[MAX_TARGETS];
+static struct _target  _g_emptyTarget; /* Zero initialized, used to reset reused target slots */
 static const char*     _g_targetsToBuild[MAX_TARGETS + 1];
 static int             _g_targetCount = 0;
 
@@ -310,10 +344,11 @@ static char*  _g_win32Argv[128];
 static char   _g_win32ArgvBuffer[MAX_COMMAND_LINE];
 static int    _g_win32CwdLen = 0;
 static _wchar _g_win32Cwd[MAX_PATH];
-static int    _g_win32ProcessCount = 0;
 static void*  _g_win32Processes[MAX_JOBS + 1]; /* +1 so the last entry is always NONE */
-static _job   _g_win32Jobs[MAX_JOBS + 1];
 #endif
+
+static int    _g_jobCount = 0;
+static _job   _g_jobs[MAX_JOBS];
 
 /*
  * Ignore warnings
@@ -517,6 +552,7 @@ _import _bool _winapi CloseHandle(void* hObject);
 _import _bool _winapi CreateProcessW(const _wchar* lpApplicationName, _wchar* lpCommandLine, void* lpProcessAttributes, void* lpThreadAttributes, int bInheritHandles, _ulong dwCreationFlags, void* lpEnvironment, const _wchar* lpCurrentDirectory, STARTUPINFOW* lpStartupInfo, PROCESS_INFORMATION* lpProcessInformation);
 _import _noreturn void _winapi ExitProcess (_uint uExitCode);
 _import _bool _winapi GetExitCodeProcess(void* hProcess, _ulong* lpExitCode);
+_import _bool _winapi TerminateProcess(void* hProcess, _uint uExitCode);
 
 _import void*  _winapi CreateFileW(const _wchar* lpFileName, _ulong dwDesiredAccess, _ulong dwShareMode, SECURITY_ATTRIBUTES* lpSecurityAttributes, _ulong dwCreationDisposition, _ulong dwFlagsAndAttributes, void* hTemplateFile);
 _import _ulong _winapi SetFilePointer(void* hFile, long lDistanceToMove, long* lpDistanceToMoveHigh, _ulong dwMoveMethod);
@@ -562,8 +598,10 @@ _import int _winapi WideCharToMultiByte(_uint CodePage, _ulong dwFlags, const _w
 static int _win32_assemble_path(str path, _wchar* buffer) {
 	int len;
 
-	if(path.len <= 0)
+	if(path.len <= 0) {
+		buffer[0] = '\0';
 		return 0;
+	}
 
 	if(path.len > 2 && ascii_isalpha(path.data[0]) && path.data[1] == ':') {
 		len = MultiByteToWideChar(CP_UTF8, 0, path.data, path.len, buffer, MAX_PATH);
@@ -597,6 +635,77 @@ static void _win32_get_lastmodified(const _wchar* filePath, _filetime* fileTime)
 	if(GetFileAttributesExW(filePath, GetFileExInfoStandard, &attributes)) {
 		fileTime->hi = attributes.ftLastWriteTime.dwHighDateTime;
 		fileTime->lo = attributes.ftLastWriteTime.dwLowDateTime;
+	}
+}
+#endif
+
+/*
+ * posix
+ */
+
+#ifdef OS_POSIX
+
+/* Paths are used as they are, relative ones are relative to the working directory like everywhere else */
+static int _posix_assemble_path(str path, char* buffer) {
+	if(path.len >= MAX_PATH)
+		return 1;
+
+	if(path.len > 0)
+		mem_copy(buffer, path.data, path.len);
+
+	buffer[path.len] = '\0';
+
+	return 0;
+}
+
+/* Descriptors are stored in handles as fd + 1 so descriptor 0 can't be mistaken for NONE */
+#define _posix_handle_from_fd(fd) ((void*)(size_t)((fd) + 1))
+#define _posix_fd_from_handle(handle) ((int)(size_t)(handle) - 1)
+
+/* Writes all of the data. Returns 1 if that isn't possible. */
+static int _posix_write_all(int fd, const char* data, int len) {
+	int written = 0;
+
+	while(written < len) {
+		const int result = (int)write(fd, data + written, len - written);
+
+		if(result < 0 && errno == EINTR)
+			continue;
+
+		if(result <= 0)
+			return 1;
+
+		written += result;
+	}
+
+	return 0;
+}
+
+/* read() that is retried when interrupted by a signal */
+static int _posix_read(int fd, char* buffer, int len) {
+	int result;
+
+	do {
+		result = (int)read(fd, buffer, len);
+	} while(result < 0 && errno == EINTR);
+
+	return result;
+}
+
+static void _posix_get_lastmodified(const char* filePath, _filetime* fileTime) {
+	struct stat st;
+
+	fileTime->hi = 0;
+	fileTime->lo = 0;
+
+	if(stat(filePath, &st) == 0) {
+#ifdef OS_MACOS
+		fileTime->hi = (_ulong)st.st_mtimespec.tv_sec;
+		fileTime->lo = (_ulong)st.st_mtimespec.tv_nsec;
+#else
+		fileTime->hi = (_ulong)st.st_mtim.tv_sec;
+		fileTime->lo = (_ulong)st.st_mtim.tv_nsec;
+#endif
 	}
 }
 #endif
@@ -844,7 +953,11 @@ static char _normalized_path_char(int c) {
 	if(is_pathsep(c))
 		return '/';
 
-	return ascii_lower(c); /* FIXME: Linux */
+#ifdef OS_LINUX
+	return (char)c; /* Case sensitive filesystem */
+#else
+	return ascii_lower(c);
+#endif
 }
 
 static _bool _path_eq(str path1, str path2) {
@@ -937,6 +1050,8 @@ static void log_flush(void) {
 #ifdef OS_WINDOWS
 		_ulong numWritten;
 		WriteFile(_g_win32StdoutHandle, _g_logBuffer, (_ulong)_g_logBufferLen, &numWritten, NONE);
+#else
+		_posix_write_all(1, _g_logBuffer, _g_logBufferLen);
 #endif
 
 		_g_logBufferLen = 0;
@@ -1000,14 +1115,24 @@ static void _log_err(str msg, int line, const char* file) {
 
 static int _create_directory(str path, int line, const char* file) {
 #ifdef OS_WINDOWS
-	_wchar  pathBuffer[MAX_PATH];
-	_wchar* p;
+	typedef _wchar _pathchar;
+#else
+	typedef char _pathchar;
+#endif
+	_pathchar  pathBuffer[MAX_PATH];
+	_pathchar* p;
 
+#ifdef OS_WINDOWS
 	_check(_win32_assemble_path(path, pathBuffer));
+#else
+	_check(_posix_assemble_path(path, pathBuffer));
+#endif
 
 	for(p = pathBuffer; *p; ++p) {
-		_wchar curr;
-		_ulong attributes;
+		_pathchar curr;
+
+		if(p == pathBuffer && is_pathsep(*p))
+			continue; /* Root directory */
 
 		while(*p && !is_pathsep(*p))
 			++p;
@@ -1015,11 +1140,18 @@ static int _create_directory(str path, int line, const char* file) {
 		curr = *p;
 		*p   = '\0';
 
-		attributes = GetFileAttributesW(pathBuffer);
+		{
+#ifdef OS_WINDOWS
+			_ulong attributes = GetFileAttributesW(pathBuffer);
 
-		if(attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
-			if(!CreateDirectoryW(pathBuffer, NONE))
+			if(attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+				if(!CreateDirectoryW(pathBuffer, NONE))
+					goto error;
+			}
+#else
+			if(mkdir(pathBuffer, 0777) != 0 && errno != EEXIST)
 				goto error;
+#endif
 		}
 
 		*p = curr;
@@ -1027,7 +1159,6 @@ static int _create_directory(str path, int line, const char* file) {
 		if(!curr)
 			break; /* Path without trailing separator: don't step over the terminator */
 	}
-#endif
 
 	return 0;
 
@@ -1052,6 +1183,62 @@ static int _copy_file(str src, str dst, int line, const char* file) {
 
 	if(!CopyFileW(srcBuffer, dstBuffer, false))
 		goto error;
+#else
+	char        srcBuffer[MAX_PATH];
+	char        finalPath[MAX_PATH];
+	char        dstBuffer[MAX_PATH];
+	_pathbuffer tmpPath;
+	char        data[8192];
+	struct stat st;
+	int         srcFd;
+	int         dstFd;
+	int         numRead;
+
+	/* Written to a temporary file that replaces the destination, so a running executable isn't written to and a failed copy leaves the old file */
+	tmpPath.len = 0;
+	_check(_path_append_raw(dst, &tmpPath));
+	_check(_path_append_raw(_s(".tmp"), &tmpPath));
+
+	_check(_create_directory(_path_without_file(dst), -1, NONE));
+	_check(_posix_assemble_path(src, srcBuffer));
+	_check(_posix_assemble_path(dst, finalPath));
+	_check(_posix_assemble_path(_str(tmpPath.data, tmpPath.len), dstBuffer));
+
+	srcFd = open(srcBuffer, O_RDONLY);
+
+	if(srcFd < 0)
+		goto error;
+
+	if(fstat(srcFd, &st) != 0) {
+		close(srcFd);
+		goto error;
+	}
+
+	dstFd = open(dstBuffer, O_WRONLY | O_CREAT | O_TRUNC, st.st_mode & 0777);
+
+	if(dstFd < 0) {
+		close(srcFd);
+		goto error;
+	}
+
+	while((numRead = _posix_read(srcFd, data, sizeof(data))) > 0) {
+		if(_posix_write_all(dstFd, data, numRead) != 0) {
+			numRead = -1;
+			break;
+		}
+	}
+
+	close(srcFd);
+
+	if(close(dstFd) != 0 || numRead < 0) {
+		unlink(dstBuffer);
+		goto error;
+	}
+
+	if(rename(dstBuffer, finalPath) != 0) {
+		unlink(dstBuffer);
+		goto error;
+	}
 #endif
 
 	return 0;
@@ -1077,6 +1264,11 @@ static int _delete_file(str path) {
 
 	_check(_win32_assemble_path(path, pathBuffer));
 	DeleteFileW(pathBuffer); /* Fails if there is no such file, which is fine */
+#else
+	char pathBuffer[MAX_PATH];
+
+	_check(_posix_assemble_path(path, pathBuffer));
+	unlink(pathBuffer); /* Fails if there is no such file, which is fine */
 #endif
 
 	return 0;
@@ -1174,6 +1366,15 @@ static void _get_lastmodified(str filePath, _filetime* fileTime) {
 	_wchar wPath[MAX_PATH];
 	_win32_assemble_path(filePath, wPath);
 	_win32_get_lastmodified(wPath, fileTime);
+#else
+	char posixPath[MAX_PATH];
+
+	if(_posix_assemble_path(filePath, posixPath) == 0) {
+		_posix_get_lastmodified(posixPath, fileTime);
+	} else {
+		fileTime->hi = 0;
+		fileTime->lo = 0;
+	}
 #endif
 }
 
@@ -1269,7 +1470,7 @@ static int _target_sources(const void* targetOrTargetName, const char* dir, cons
  * Adds sources in a directory (relative to the project directory, or NONE),
  */
 #define target_sources(target_or_target_name, dir, source_list) \
-	_target_sources(target_or_target_name, dir, source_list, __LINE__, __FILE__)
+	_check(_target_sources(target_or_target_name, dir, source_list, __LINE__, __FILE__))
 
 /*
  * Target output files
@@ -1277,7 +1478,7 @@ static int _target_sources(const void* targetOrTargetName, const char* dir, cons
  * Everything goes into a subdirectory of the build directory named after the build config so that artifacts of
  * different configs don't mix:
  *   <build dir>/<config>/<target name>.<ext> (binaries, pdb)
- *   <build dir>/<config>/obj/<target name>/<source path relative to project dir>.obj  (objects, compiler pdb)
+ *   <build dir>/<config>/.obj/<target name>/<source path relative to project dir>.<obj ext>  (objects, compiler pdb)
  */
 
 static str _config_dirname(_buildconfig buildConfig) {
@@ -1295,8 +1496,10 @@ static str _config_dirname(_buildconfig buildConfig) {
 
 /*
  * Appends a relative or absolute path so that it stays inside the build directory:
- * Absolute paths are made relative to the working directory (or lose their root if they are outside of it),
+ * Absolute paths are made relative to the working directory. If they are outside of it, their root is replaced by
+ * a '__root' (POSIX) or '__<drive letter>' (Windows) segment.
  * '.' segments are removed and '..' segments become '__'.
+ * To keep the mapping unique, literal segments starting with '__' get an additional '_' prepended.
  */
 static int _path_append_build_rel(str path, _pathbuffer* buffer) {
 	if(_path_is_abs(path)) {
@@ -1304,10 +1507,14 @@ static int _path_append_build_rel(str path, _pathbuffer* buffer) {
 			path.data += _g_cwd.len;
 			path.len  -= _g_cwd.len;
 		} else {
-			while(path.len > 0 && !is_pathsep(path.data[0])) {
-				++path.data;
-				--path.len;
-			}
+#ifdef OS_WINDOWS
+			_check(_path_append_raw(_s("__"), buffer));
+			_check(_path_add_segment(_str(path.data, 1), buffer)); /* Drive letter */
+			path.data += 2;
+			path.len  -= 2;
+#else
+			_check(_path_add_segment(_s("__root"), buffer));
+#endif
 		}
 	}
 
@@ -1334,6 +1541,8 @@ static int _path_append_build_rel(str path, _pathbuffer* buffer) {
 
 		if(_str_eq(segment, _s("..")))
 			segment = _s("__");
+		else if(segment.len >= 2 && segment.data[0] == '_' && segment.data[1] == '_')
+			_check(_path_append_raw(_s("_"), buffer)); /* Escape so it can't collide with the special segments */
 
 		_check(hasPathSep ? _path_add_segment(segment, buffer) : _path_append_raw(segment, buffer));
 	}
@@ -1342,10 +1551,7 @@ static int _path_append_build_rel(str path, _pathbuffer* buffer) {
 }
 
 static int _make_config_dirpath(_pathbuffer* buffer) {
-	if(!_path_is_abs(_g_buildDir))
-		_check(_path_add_segment(_g_cwd, buffer));
-
-	_check(_path_add_segment(_g_buildDir, buffer));
+	_check(_path_add_project_dir(_g_buildDir, buffer));
 	_check(_path_add_segment(_config_dirname(_g_config), buffer));
 
 	return 0;
@@ -1380,7 +1586,7 @@ static str _artifact_file_ext(_artifact_type artifactType) {
 	case SharedLibrary:
 #ifdef OS_WINDOWS
 		return _s(".dll");
-#elif OS == OS_MACOS
+#elif defined(OS_MACOS)
 		return _s(".dylib");
 #else
 		return _s(".so");
@@ -1473,9 +1679,18 @@ static void* _open_file(str path, _bool forWriting) {
 
 	return handle != INVALID_HANDLE_VALUE ? handle : NONE;
 #else
-	(void)path;
-	(void)forWriting;
-	return NONE;
+	char pathBuffer[MAX_PATH];
+	int  fd;
+
+	if(path.len <= 0 || _posix_assemble_path(path, pathBuffer) != 0)
+		return NONE;
+
+	if(forWriting)
+		fd = open(pathBuffer, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+	else
+		fd = open(pathBuffer, O_RDONLY);
+
+	return fd >= 0 ? _posix_handle_from_fd(fd) : NONE;
 #endif
 }
 
@@ -1484,7 +1699,8 @@ static void _close_file(void* handle) {
 	if(handle != NONE)
 		CloseHandle(handle);
 #else
-	(void)handle;
+	if(handle != NONE)
+		close(_posix_fd_from_handle(handle));
 #endif
 }
 
@@ -1511,8 +1727,15 @@ static int _filereader_getc(_filereader* reader) {
 		reader->pos = 0;
 		reader->len = (int)bytesRead;
 #else
-		reader->eof = true;
-		return -1;
+		const int bytesRead = reader->eof ? -1 : _posix_read(_posix_fd_from_handle(reader->handle), reader->buffer, sizeof(reader->buffer));
+
+		if(bytesRead <= 0) {
+			reader->eof = true;
+			return -1;
+		}
+
+		reader->pos = 0;
+		reader->len = bytesRead;
 #endif
 	}
 
@@ -1575,6 +1798,9 @@ static void _filewriter_flush(_filewriter* writer) {
 		if(!WriteFile(writer->handle, writer->buffer, (_ulong)writer->len, &bytesWritten, NONE) || (int)bytesWritten != writer->len)
 			writer->failed = true;
 	}
+#else
+	if(writer->len > 0 && !writer->failed && _posix_write_all(_posix_fd_from_handle(writer->handle), writer->buffer, writer->len) != 0)
+		writer->failed = true;
 #endif
 
 	writer->len = 0;
@@ -1663,7 +1889,7 @@ static _bool _dependency_up_to_date(str dependency, str workingDir, _filetime ar
 	return true;
 }
 
-static _bool _depfile_up_to_date(str depFilePath, str workingDir, _filetime artifactTime, _bool missingIsUpToDate) {
+static _bool _depfile_up_to_date(str depFilePath, str workingDir, _filetime artifactTime) {
 	_filereader reader;
 	char        token[MAX_PATH];
 	int         tokenLen = 0;
@@ -1671,7 +1897,7 @@ static _bool _depfile_up_to_date(str depFilePath, str workingDir, _filetime arti
 	void*       handle   = _open_file(depFilePath, false);
 
 	if(handle == NONE)
-		return missingIsUpToDate;
+		return false;
 
 	_filereader_init(&reader, handle);
 
@@ -1742,7 +1968,7 @@ done:
 	return result;
 }
 
-static _bool _source_up_to_date(const _source* source, _filetime artifactTime, _bool missingIsUpToDate) {
+static _bool _source_up_to_date(const _source* source, _filetime artifactTime) {
 	_pathbuffer pathBuffer;
 
 	if(!_filetime_is_newer(artifactTime, source->lastModified))
@@ -1756,35 +1982,39 @@ static _bool _source_up_to_date(const _source* source, _filetime artifactTime, _
 	if(_make_depfile_path(source, &pathBuffer) != 0)
 		return false;
 
-	return _depfile_up_to_date(_str(pathBuffer.data, pathBuffer.len), source->target->projectDir, artifactTime, missingIsUpToDate);
+	return _depfile_up_to_date(_str(pathBuffer.data, pathBuffer.len), source->target->projectDir, artifactTime);
 }
 
+static _noreturn void _deinit_and_exit(int exitCode);
+
+/*
+ * Errors exit the build program right away since the returned target is used as a value and can't be checked by the
+ * project like the other commands
+ */
 static Target _add_target(const char* name, _artifact_type type, int line, const char* file) {
 	_pathbuffer pathBuffer;
 	Target      target;
 
 	if(_g_targetCount >= MAX_TARGETS) {
-		_log_err(_s("Too many targets, define MAX_TARGETS to increase limit (" _stringify(MAX_TARGETS) ")"), line, file); \
-		log_flush();
-		return NONE;
+		_log_err(_s("Too many targets, define MAX_TARGETS to increase limit (" _stringify(MAX_TARGETS) ")"), line, file);
+		_deinit_and_exit(1);
 	}
 
-	target = find_target(name);
-
-	if(target != NONE) {
+	if(find_target(name) != NONE) {
 		_log_err(_s("Target name must be unique"), line, file);
-		log_flush();
-		return NONE;
+		_deinit_and_exit(1);
 	}
 
+	pathBuffer.len = 0;
+	if(_make_target_filepath(_cstr(name), type, &pathBuffer) != 0)
+		_deinit_and_exit(1);
+
+	/* Only registered once it is complete. The slot may have been used before (by the build program target) */
 	target             = &_g_targets[_g_targetCount++];
+	*target            = _g_emptyTarget;
 	target->name       = name;
 	target->projectDir = _g_currentProjectDir;
 	target->type       = type;
-
-	pathBuffer.len = 0;
-	if(_make_target_filepath(_cstr(target->name), target->type, &pathBuffer) != 0)
-		return NONE;
 
 	_get_lastmodified(_str(pathBuffer.data, pathBuffer.len), &target->_lastModified);
 
@@ -1838,13 +2068,14 @@ static str _compiler_executable(_sourcekind sourceKind) {
 	}
 }
 
-static str _linker_executable(void) {
+static str _linker_executable(_bool cpp) {
 #ifdef COMPILER_MSVC
+	(void)cpp;
 	return _s("cl");
 #elif defined(COMPILER_CLANG)
-	return _s("clang");
+	return cpp ? _s("clang++") : _s("clang"); /* The C++ driver links the C++ standard library */
 #elif defined(COMPILER_GCC)
-	return _s("gcc");
+	return cpp ? _s("g++") : _s("gcc");
 #else
 	#error "Unsupported linker"
 #endif
@@ -1870,11 +2101,19 @@ static void _log_cmdline(const _cmdlinebuffer* cmdLine) {
 #ifdef OS_WINDOWS
 	_log_msg(_str(cmdLine->buffer, cmdLine->len), -1, NONE);
 #else
-	int i;
-	_log_msg(_cstr(cmdLine.argv[0]), -1, NONE);
-	for(i = 1; i < cmdLine.argc; ++i) {
-		_log_raw(_cstr(cmdLine.argv[i]), -1, NONE);
-		_log_raw(_s(" "), -1, NONE);
+	const char* arg = cmdLine->buffer;
+	const char* end = cmdLine->buffer + cmdLine->len;
+
+	_log_msg(_emptyString, -1, NONE);
+
+	while(arg < end) {
+		const str argStr = _cstr(arg);
+
+		if(arg != cmdLine->buffer)
+			_log_raw(_s(" "));
+
+		_log_raw(argStr);
+		arg += argStr.len + 1;
 	}
 #endif
 }
@@ -1882,8 +2121,8 @@ static void _log_cmdline(const _cmdlinebuffer* cmdLine) {
 static int _cmdline_arg_push(str s, _cmdlinebuffer* cmdLine, int append) {
 #ifdef OS_WINDOWS
 	int needsEscape = s.len == 0 && !append; /* Escape empty arguments so they are not lost */
-#endif
 	int i;
+#endif
 
 	if(append && cmdLine->len > 0)
 		--cmdLine->len;
@@ -1963,9 +2202,8 @@ static int _cmdline_arg_push(str s, _cmdlinebuffer* cmdLine, int append) {
 		++cmdLine->len;
 	}
 #else
-	cmdLine->buffer[cmdLine->len] = '\0';
+	cmdLine->buffer[cmdLine->len] = '\0'; /* Arguments are separated by \0, the terminating \0 of an argument can be overwritten by append */
 	++cmdLine->len;
-	#error "Update argc and argv here"
 #endif
 
 	return 0;
@@ -1979,7 +2217,6 @@ too_long:
 #define _cmdline_append_arg(arg, cmd_line) _cmdline_arg_push((arg), (cmd_line), 1)
 
 static int _cmdline_combine(_cmdlinebuffer* cmdLine, const _cmdlinebuffer* other) {
-#ifdef OS_WINDOWS
 	if(cmdLine->len + other->len > MAX_COMMAND_LINE) {
 		log_err("Command line too long, define MAX_COMMAND_LINE to increase limit (" _stringify(MAX_COMMAND_LINE) ")");
 		return 1;
@@ -1987,14 +2224,11 @@ static int _cmdline_combine(_cmdlinebuffer* cmdLine, const _cmdlinebuffer* other
 
 	mem_copy(cmdLine->buffer + cmdLine->len, other->buffer, other->len);
 	cmdLine->len += other->len;
-#else
-	int i;
-	for(i = 0; i < other.argc; ++i)
-		_check(_cmdline_add_arg(_cstr(other.argv[i]), cmdLine)));
-#endif
 
 	return 0;
 }
+
+static int _add_defines_callback(str defineStr, void* userData, int line, const char* file);
 
 static int _cmdline_add_compile_options(const _source* source, const _compileoptions* defaults, const _compileoptions* overrides, _cmdlinebuffer* cmdLine) {
 	const _clanguageversion   cVersion      = overrides->cVersion != CDefault ? overrides->cVersion : defaults->cVersion;
@@ -2025,7 +2259,11 @@ static int _cmdline_add_compile_options(const _source* source, const _compileopt
 			_check(_cmdline_add_arg(_s(_stdopt"c11"), cmdLine));
 			break;
 		case C23:
+#if (defined(COMPILER_CLANG) && __clang_major__ < 18) || (defined(COMPILER_GCC) && __GNUC__ < 14)
+			_check(_cmdline_add_arg(_s(_stdopt"c2x"), cmdLine)); /* Older name of the C23 standard */
+#else
 			_check(_cmdline_add_arg(_s(_stdopt"c23"), cmdLine));
+#endif
 			break;
 		default:
 			break;
@@ -2061,6 +2299,12 @@ static int _cmdline_add_compile_options(const _source* source, const _compileopt
 	}
 #undef _stdopt
 
+#ifdef OS_LINUX
+	/* Position independent code is not the default everywhere, objects can end up in a shared library */
+	if(source->target->type == SharedLibrary || source->target->type == StaticLibrary)
+		_check(_cmdline_add_arg(_s("-fPIC"), cmdLine));
+#endif
+
 	if(optimizations == OptimizeNone) {
 #ifdef COMPILER_MSVC
 		_check(_cmdline_add_arg(_s("/Od"), cmdLine));
@@ -2081,13 +2325,8 @@ static int _cmdline_add_compile_options(const _source* source, const _compileopt
 #endif
 	}
 
-	if(_g_config != Debug) {
-#ifdef COMPILER_MSVC
-		_check(_cmdline_add_arg(_s("/DNDEBUG"), cmdLine));
-#else
-		_check(_cmdline_add_arg(_s("-DNDEBUG"), cmdLine));
-#endif
-	}
+	if(_g_config != Debug)
+		_check(_add_defines_callback(_s("NDEBUG"), cmdLine, -1, NONE));
 
 	if(debugInfo == Enabled) {
 #ifdef COMPILER_MSVC
@@ -2157,7 +2396,7 @@ static int _build_compiler_cmdline(const _source* source, str objFilePath, _cmdl
 #else
 		pathBuffer.len = 0;
 		_check(_make_depfile_path(source, &pathBuffer));
-		_check(_cmdline_add_arg(_s("-MD"), cmdLine));
+		_check(_cmdline_add_arg(_s("-MMD"), cmdLine)); /* System headers are left out, checking them on every build is slow (hundreds per C++ source) */
 		_check(_cmdline_add_arg(_s("-MF"), cmdLine));
 		_check(_cmdline_add_arg(_str(pathBuffer.data, pathBuffer.len), cmdLine));
 #endif
@@ -2249,10 +2488,31 @@ static int _build_librarian_cmdline(Target target, _cmdlinebuffer* cmdLine) {
 	_check(_cmdline_add_arg(_s("/OUT:"), cmdLine));
 	_check(_cmdline_append_arg(_str(pathBuffer.data, pathBuffer.len), cmdLine));
 #else
+	/* ar adds to an existing archive, which would keep the objects of removed sources */
+	_check(_delete_file(_str(pathBuffer.data, pathBuffer.len)));
 	_check(_cmdline_add_arg(_str(pathBuffer.data, pathBuffer.len), cmdLine));
 #endif
 
 	return _cmdline_add_object_files(target, cmdLine);
+}
+
+/*
+ * Whether the target or a library it links against has C++ sources, which need the C++ driver to link
+ */
+static _bool _target_has_cpp_sources(Target target) {
+	int i;
+
+	for(i = 0; i < _g_sourceCount; ++i) {
+		if(_g_sources[i].target == target && _g_sources[i].kind == CppSrc)
+			return true;
+	}
+
+	for(i = 0; i < target->_linkDependencyCount; ++i) {
+		if(_target_has_cpp_sources(target->_linkDependencies[i]))
+			return true;
+	}
+
+	return false;
 }
 
 static int _build_linker_cmdline(Target target, _cmdlinebuffer* cmdLine) {
@@ -2264,7 +2524,7 @@ static int _build_linker_cmdline(Target target, _cmdlinebuffer* cmdLine) {
 	cmdLine->len   = 0;
 	pathBuffer.len = 0;
 
-	_check(_cmdline_add_arg(_linker_executable(), cmdLine));
+	_check(_cmdline_add_arg(_linker_executable(_target_has_cpp_sources(target)), cmdLine));
 
 	/*
 	 * Object files come before the libraries in the link options: GNU ld only takes symbols from a library that are
@@ -2286,6 +2546,18 @@ static int _build_linker_cmdline(Target target, _cmdlinebuffer* cmdLine) {
 	if(target->type == SharedLibrary) {
 #ifdef COMPILER_MSVC
 		_check(_cmdline_add_arg(_s("/DLL"), cmdLine));
+#elif defined(OS_POSIX)
+	#ifdef OS_MACOS
+		_check(_cmdline_add_arg(_s("-dynamiclib"), cmdLine));
+		_check(_cmdline_add_arg(_s("-install_name"), cmdLine));
+		_check(_cmdline_add_arg(_s("@rpath/"), cmdLine));
+	#else
+		_check(_cmdline_add_arg(_s("-shared"), cmdLine));
+		_check(_cmdline_add_arg(_s("-Wl,-soname,"), cmdLine)); /* Name that is recorded in what links the library */
+	#endif
+
+		_check(_cmdline_append_arg(_file_basename(_file_without_path(_cstr(target->name))), cmdLine));
+		_check(_cmdline_append_arg(_artifact_file_ext(SharedLibrary), cmdLine));
 #else
 		_check(_cmdline_add_arg(_s("--shared"), cmdLine));
 #endif
@@ -2302,9 +2574,7 @@ static int _build_linker_cmdline(Target target, _cmdlinebuffer* cmdLine) {
 		_check(_make_target_filepath(_cstr(target->name), DebugInformation, &pathBuffer));
 		_check(_cmdline_append_arg(_str(pathBuffer.data, pathBuffer.len), cmdLine));
 	}
-#endif
 
-#ifdef COMPILER_MSVC
 	_check(_cmdline_add_arg(_s("/OUT:"), cmdLine));
 #else
 	_check(_cmdline_add_arg(_s("-o"), cmdLine));
@@ -2538,6 +2808,20 @@ static _bool _link_dependencies_done(Target target) {
 	return true;
 }
 
+/*
+ * Returns a dependency that failed to build, NONE if there is none
+ */
+static Target _failed_link_dependency(Target target) {
+	int i;
+
+	for(i = 0; i < target->_linkDependencyCount; ++i) {
+		if(target->_linkDependencies[i]->_linkState == LinkFailed)
+			return target->_linkDependencies[i];
+	}
+
+	return NONE;
+}
+
 static int _target_link(Target target, Target linkedTarget, int line, const char* file) {
 	_pathbuffer targetLibDirBuffer;
 	int         i;
@@ -2565,13 +2849,19 @@ static int _target_link(Target target, Target linkedTarget, int line, const char
 	targetLibDirBuffer.len = 0;
 	_check(_make_target_filepath(_cstr(linkedTarget->name), linkedTarget->type, &targetLibDirBuffer));
 
-	/* Static libraries by path because -l<name> looks for <name>.lib or lib<name>.a, not the <name>.a created here */
-	if(linkedTarget->type == StaticLibrary) {
-		_check(_cmdline_add_arg(_str(targetLibDirBuffer.data, targetLibDirBuffer.len), &target->linkOpt._flags));
-	} else {
+	/*
+	 * Libraries are linked by path because -l<name> looks for lib<name>.a/.so, not the <name>.a/.so created here.
+	 * On Windows only static libraries are, a DLL is linked through its import library.
+	 * No run path is set, that is up to the project.
+	 */
+#ifdef OS_WINDOWS
+	if(linkedTarget->type != StaticLibrary) {
 		_check(_target_lib_path(_path_without_file(_str(targetLibDirBuffer.data, targetLibDirBuffer.len)), &target->linkOpt._flags));
 		_check(_target_link_lib(_cstr(linkedTarget->name), &target->linkOpt._flags));
+		return 0;
 	}
+#endif
+	_check(_cmdline_add_arg(_str(targetLibDirBuffer.data, targetLibDirBuffer.len), &target->linkOpt._flags));
 
 	return 0;
 }
@@ -2600,13 +2890,13 @@ static int _add_libs_callback(str lib, void* userData, int line, const char* fil
 
 #define target_link_libraries(target_or_target_name, library_list_or_target) \
 	do { \
-		Target target = _get_target(target_or_target_name, __LINE__, __FILE__); \
-		if(target == NONE) \
+		Target _target = _get_target(target_or_target_name, __LINE__, __FILE__); \
+		if(_target == NONE) \
 			return 1; \
 		if(_is_target_ptr(library_list_or_target)) \
-			_check(_target_link(target, (Target)library_list_or_target, __LINE__, __FILE__)); \
+			_check(_target_link(_target, (Target)library_list_or_target, __LINE__, __FILE__)); \
 		else \
-			_check(_parse_list((const char*)library_list_or_target, _add_libs_callback, target, __LINE__, __FILE__)); \
+			_check(_parse_list((const char*)library_list_or_target, _add_libs_callback, _target, __LINE__, __FILE__)); \
 	} while((void)0,0)
 
 static int _add_lib_paths_callback(str libPath, void* userData, int line, const char* file) {
@@ -2638,18 +2928,17 @@ static int _add_lib_paths_callback(str libPath, void* userData, int line, const 
 
 #define target_install_directory(target_or_target_name, install_dir) \
 	do { \
-		Target target = _get_target(target_or_target_name, __LINE__, __FILE__); \
-		if(target == NONE) \
+		Target _target = _get_target(target_or_target_name, __LINE__, __FILE__); \
+		if(_target == NONE) \
 			return 1; \
-		target->installDir     = _cstr(install_dir); \
-		target->installDirBase = _g_projectFileDir; \
+		_target->installDir     = _cstr(install_dir); \
+		_target->installDirBase = _g_projectFileDir; \
 	} while((void)0,0)
 
 /*
  * Process creation
  */
 
-#ifdef OS_WINDOWS
 /*
  * Whether a line of compiler or linker output is a diagnostic worth showing
  */
@@ -2717,7 +3006,11 @@ static void _finish_job_output(void* outputHandle, _bool failed, _filewriter* de
 				_log_msg(_emptyString, -1, NONE);
 		}
 
+#ifdef OS_WINDOWS
 		SetFilePointer(outputHandle, 0, NONE, 0); /* FILE_BEGIN. The file position is shared with the finished job */
+#else
+		lseek(_posix_fd_from_handle(outputHandle), 0, SEEK_SET); /* The file position is shared with the finished job */
+#endif
 		_filereader_init(&reader, outputHandle);
 		atLineStart = true;
 
@@ -2801,7 +3094,7 @@ static void _finish_compile_job(const _source* source, void* outputHandle, _bool
  * Handles the output of a finished job and closes its handles
  */
 static void _close_job(int jobIdx, _bool failed) {
-	const _job* job = &_g_win32Jobs[jobIdx];
+	const _job* job = &_g_jobs[jobIdx];
 
 	if(job->stdOut != NONE) { /* The relaunched build program writes to the console directly */
 		if(job->source != NONE && _source_has_depfile(job->source))
@@ -2809,16 +3102,79 @@ static void _close_job(int jobIdx, _bool failed) {
 		else
 			_finish_job_output(job->stdOut, failed, NONE);
 
-		CloseHandle(job->stdOut);
+		_close_file(job->stdOut);
 	}
 
 	if(job->target != NONE)
-		job->target->_linkState = Linked;
+		job->target->_linkState = failed ? LinkFailed : Linked;
 
+#ifdef OS_WINDOWS
 	CloseHandle(_g_win32Processes[jobIdx]);
+#endif
 }
 
+/*
+ * Kills all running jobs. Their output is discarded and the files they were writing are deleted so a later
+ * incremental build doesn't mistake partially written artifacts for up to date ones.
+ */
+static void _abort_all_jobs(void) {
+	int i;
+
+	for(i = 0; i < _g_jobCount; ++i) {
+		const _job* job = &_g_jobs[i];
+		_pathbuffer pathBuffer;
+
+#ifdef OS_WINDOWS
+		TerminateProcess(_g_win32Processes[i], 1);
+		WaitForSingleObject(_g_win32Processes[i], INFINITE);
+		CloseHandle(_g_win32Processes[i]);
+#else
+		kill(job->pid, SIGKILL);
+		while(waitpid(job->pid, NONE, 0) < 0 && errno == EINTR) {}
 #endif
+
+		if(job->stdOut != NONE)
+			_close_file(job->stdOut);
+
+		pathBuffer.len = 0;
+
+		if(job->source != NONE) {
+			if(_make_source_filepath(job->source, ObjectFile, &pathBuffer) == 0)
+				_delete_file(_str(pathBuffer.data, pathBuffer.len));
+
+			pathBuffer.len = 0;
+
+			if(_source_has_depfile(job->source) && _make_depfile_path(job->source, &pathBuffer) == 0)
+				_delete_file(_str(pathBuffer.data, pathBuffer.len));
+		} else if(job->target != NONE) {
+			if(_make_target_filepath(_cstr(job->target->name), job->target->type, &pathBuffer) == 0)
+				_delete_file(_str(pathBuffer.data, pathBuffer.len));
+		}
+	}
+
+#ifdef OS_WINDOWS
+	mem_fill(_g_win32Processes, 0, sizeof(_g_win32Processes));
+#endif
+	_g_jobCount = 0;
+}
+
+static void _remove_job(int jobIdx, int exitCode) {
+	_close_job(jobIdx, exitCode != 0);
+
+	if(exitCode != 0) {
+		_g_jobError = exitCode;
+
+		if(_g_jobs[jobIdx].source != NONE)
+			_g_jobs[jobIdx].source->target->_compileFailed = true;
+	}
+
+	--_g_jobCount;
+	_g_jobs[jobIdx] = _g_jobs[_g_jobCount];
+#ifdef OS_WINDOWS
+	_g_win32Processes[jobIdx]      = _g_win32Processes[_g_jobCount];
+	_g_win32Processes[_g_jobCount] = NONE;
+#endif
+}
 
 /*
  * Waits for any running job to finish and removes it from the job list. Fails if no job is running or the wait itself
@@ -2831,38 +3187,53 @@ static int _wait_any_job(void) {
 
 	log_flush(); /* Show the pending log line before blocking */
 
-	wait = WaitForMultipleObjects((_ulong)_g_win32ProcessCount, _g_win32Processes, 0, INFINITE);
+	wait = WaitForMultipleObjects((_ulong)_g_jobCount, _g_win32Processes, 0, INFINITE);
 
 	if(wait == WAIT_FAILED) {
 		/* No way to tell which job the wait failed for, give up on all of them */
 		const int error = (int)GetLastError();
-		int       i;
-
-		for(i = 0; i < _g_win32ProcessCount; ++i)
-			_close_job(i, true);
-
-		mem_fill(_g_win32Processes, 0, sizeof(_g_win32Processes));
-		mem_fill(_g_win32Jobs, 0, sizeof(_g_win32Jobs));
-		_g_win32ProcessCount = 0;
-
+		_abort_all_jobs();
 		return error;
 	}
 
 	GetExitCodeProcess(_g_win32Processes[wait], &exitCode);
-	_close_job((int)wait, exitCode != 0);
-
-	if(exitCode != 0)
-		_g_jobError = (int)exitCode;
-
-	--_g_win32ProcessCount;
-	_g_win32Processes[wait]                 = _g_win32Processes[_g_win32ProcessCount];
-	_g_win32Jobs[wait]                      = _g_win32Jobs[_g_win32ProcessCount];
-	_g_win32Processes[_g_win32ProcessCount] = NONE;
-	mem_fill(&_g_win32Jobs[_g_win32ProcessCount], 0, sizeof(_job));
+	_remove_job((int)wait, (int)exitCode);
 
 	return 0;
 #else
-	return 1;
+	int status;
+	int pid;
+	int i;
+
+	log_flush(); /* Show the pending log line before blocking */
+
+	for(;;) {
+		do {
+			pid = (int)waitpid(-1, &status, 0);
+		} while(pid < 0 && errno == EINTR);
+
+		if(pid < 0) {
+			/* No way to tell which job the wait failed for, give up on all of them */
+			const int error = errno;
+			_abort_all_jobs();
+			return error != 0 ? error : 1;
+		}
+
+		for(i = 0; i < _g_jobCount; ++i) {
+			if(_g_jobs[i].pid == pid)
+				break;
+		}
+
+		if(i < _g_jobCount)
+			break;
+	}
+
+	if(WIFEXITED(status))
+		_remove_job(i, WEXITSTATUS(status));
+	else
+		_remove_job(i, 128 + (WIFSIGNALED(status) ? WTERMSIG(status) : 0)); /* Killed, the way a shell reports it */
+
+	return 0;
 #endif
 }
 
@@ -2871,19 +3242,16 @@ static int _wait_any_job(void) {
  * failed is in _g_jobError.
  */
 static int _wait_jobs(void) {
-#ifdef OS_WINDOWS
-	while(_g_win32ProcessCount > 0)
+	while(_g_jobCount > 0)
 		_check(_wait_any_job());
-#endif
 
 	return 0;
 }
 
 /*
- * Starts a process. source is the source of a compile job (for its dependency file and output), target the target of a
- * link job (marked done when the job finishes), NONE for other jobs.
+ * Starts the process of job slot _g_jobCount and sets its output handle (and pid)
  */
-static int _add_job(const _cmdlinebuffer* cmdLine, str workingDir, _bool redirectOutput, const _source* source, Target target) {
+static int _start_process(const _cmdlinebuffer* cmdLine, str workingDir, _bool redirectOutput, _job* job) {
 #ifdef OS_WINDOWS
 	_wchar              workingDirBuffer[MAX_PATH];
 	_wchar              cmdLineBuffer[MAX_COMMAND_LINE + 1];
@@ -2894,19 +3262,12 @@ static int _add_job(const _cmdlinebuffer* cmdLine, str workingDir, _bool redirec
 	SECURITY_ATTRIBUTES securityAttributes;
 	void*               outputFile = NONE;
 
-	/* A log line is only written once it ends, i.e. with the next message. Show what is about to run now. */
-	log_flush();
-
 	workingDirBuffer[workingDirLen] = '\0';
 	cmdLineBuffer[cmdLineLen]       = '\0';
 
 	mem_fill(&startupInfo, 0, sizeof(startupInfo));
 	mem_fill(&processInfo, 0, sizeof(processInfo));
 	mem_fill(&securityAttributes, 0, sizeof(securityAttributes));
-
-	/* Max job slots used, wait for one to finish */
-	if(_g_win32ProcessCount >= _g_maxJobs)
-		_check(_wait_any_job());
 
 	securityAttributes.nLength        = sizeof(SECURITY_ATTRIBUTES);
 	securityAttributes.bInheritHandle = 1;
@@ -2955,15 +3316,126 @@ static int _add_job(const _cmdlinebuffer* cmdLine, str workingDir, _bool redirec
 
 	CloseHandle(processInfo.hThread);
 
-	_g_win32Processes[_g_win32ProcessCount]   = processInfo.hProcess;
-	_g_win32Jobs[_g_win32ProcessCount].stdOut = outputFile;
-	_g_win32Jobs[_g_win32ProcessCount].source = source;
-	_g_win32Jobs[_g_win32ProcessCount].target = target;
-	++_g_win32ProcessCount;
+	_g_win32Processes[_g_jobCount] = processInfo.hProcess;
+	job->stdOut                    = outputFile;
 #else
-	(void)source;
-	(void)target;
+	char        workingDirBuffer[MAX_PATH];
+	char*       argv[MAX_ARGS + 1];
+	const char* arg = cmdLine->buffer;
+	const char* end = cmdLine->buffer + cmdLine->len;
+	int         argc = 0;
+	int         outputFd = -1;
+	int         pid;
+
+	while(arg < end) {
+		if(argc >= MAX_ARGS) {
+			_log_err(_s("Too many arguments, define MAX_ARGS to increase limit (" _stringify(MAX_ARGS) ")"), -1, NONE);
+			return 1;
+		}
+
+		argv[argc++] = (char*)arg;
+		arg         += _cstr(arg).len + 1;
+	}
+
+	argv[argc] = NONE;
+
+	if(argc == 0 || _posix_assemble_path(workingDir, workingDirBuffer) != 0) {
+		_log_err(_s("Invalid process arguments or working directory"), -1, NONE);
+		return 1;
+	}
+
+	if(redirectOutput) {
+		/*
+		 * Job output goes to a temporary file instead of a pipe.
+		 * It is only read after the job has finished, which would deadlock as soon as a job fills up the pipe buffer.
+		 */
+		char        tempFile[MAX_PATH];
+		_pathbuffer tempPath;
+		const char* tempDir = getenv("TMPDIR");
+
+		if(tempDir == NONE || tempDir[0] == '\0')
+			tempDir = "/tmp";
+
+		tempPath.len = 0;
+		_check(_path_add_segment(_cstr(tempDir), &tempPath));
+		_check(_path_append_raw(_s("bldXXXXXX"), &tempPath));
+		_check(_posix_assemble_path(_str(tempPath.data, tempPath.len), tempFile));
+
+		outputFd = mkstemp(tempFile);
+
+		if(outputFd < 0) {
+			_log_err(_s("Failed to create temporary file for job output"), -1, NONE);
+			return errno != 0 ? errno : 1;
+		}
+
+		unlink(tempFile); /* Gone once the descriptors are closed */
+		fcntl(outputFd, F_SETFD, FD_CLOEXEC); /* Other jobs must not inherit it. The job gets it as stdout and stderr below */
+	}
+
+	pid = (int)fork();
+
+	if(pid < 0) {
+		const int error = errno;
+
+		if(outputFd >= 0)
+			close(outputFd);
+
+		_log_err(_s("Failed to start process '"), -1, NONE);
+		_log_raw(_cstr(cmdLine->buffer));
+		_log_raw(_s("'"));
+		return error != 0 ? error : 1;
+	}
+
+	if(pid == 0) {
+		static const char failMsg[]    = "Failed to execute ";
+		static const char failDirMsg[] = "Failed to change to the working directory for ";
+
+		if(outputFd >= 0) {
+			dup2(outputFd, 1);
+			dup2(outputFd, 2);
+		} else {
+			dup2(1, 2);
+		}
+
+		if(workingDir.len == 0 || chdir(workingDirBuffer) == 0) {
+			execvp(argv[0], argv);
+			if(write(2, failMsg, sizeof(failMsg) - 1)) {}
+		} else {
+			if(write(2, failDirMsg, sizeof(failDirMsg) - 1)) {}
+		}
+
+		/* Nothing to do if writing fails too */
+		if(write(2, argv[0], str_len(argv[0]))) {}
+		if(write(2, "\n", 1)) {}
+		_exit(127);
+	}
+
+	job->pid    = pid;
+	job->stdOut = outputFd >= 0 ? _posix_handle_from_fd(outputFd) : NONE;
 #endif
+
+	return 0;
+}
+
+/*
+ * Starts a process. source is the source of a compile job (for its dependency file and output), target the target of a
+ * link job (marked done when the job finishes), NONE for other jobs.
+ */
+static int _add_job(const _cmdlinebuffer* cmdLine, str workingDir, _bool redirectOutput, const _source* source, Target target) {
+	_job* job;
+
+	/* A log line is only written once it ends, i.e. with the next message. Show what is about to run now. */
+	log_flush();
+
+	/* Max job slots used, wait for one to finish */
+	if(_g_jobCount >= _g_maxJobs)
+		_check(_wait_any_job());
+
+	job = &_g_jobs[_g_jobCount];
+	_check(_start_process(cmdLine, workingDir, redirectOutput, job));
+	job->source = source;
+	job->target = target;
+	++_g_jobCount;
 
 	return 0;
 }
@@ -2980,7 +3452,7 @@ static int _add_compile_job(_source* source) {
 
 	_get_lastmodified(objFilePath, &objLastModified);
 
-	if(_g_incremental && _source_up_to_date(source, objLastModified, false))
+	if(_g_incremental && _source_up_to_date(source, objLastModified))
 		return 0;
 
 	_check(_build_compiler_cmdline(source, objFilePath, &cmdLine));
@@ -3007,7 +3479,10 @@ static int _add_link_job(Target target) {
 
 	if(!target->_needsLink) {
 		for(i = 0; i < target->_linkDependencyCount; ++i) {
-			if(target->_linkDependencies[i]->_needsLink) {
+			const Target dependency = target->_linkDependencies[i];
+
+			/* Relinked in this run, or in an earlier one that didn't (successfully) relink this target */
+			if(dependency->_needsLink || _filetime_is_newer(dependency->_lastModified, target->_lastModified)) {
 				target->_needsLink = true;
 				break;
 			}
@@ -3040,15 +3515,6 @@ static int _add_link_job(Target target) {
 
 	_check(_build_linker_cmdline(target, &cmdLine));
 
-#ifndef COMPILER_MSVC
-	/* ar adds to an existing archive, which would keep the objects of removed sources */
-	if(target->type == StaticLibrary) {
-		pathBuffer.len = 0;
-		_check(_make_target_filepath(_cstr(target->name), StaticLibrary, &pathBuffer));
-		_check(_delete_file(_str(pathBuffer.data, pathBuffer.len)));
-	}
-#endif
-
 	if(target->type == StaticLibrary)
 		_log_msg(_s("Creating "), -1, NONE);
 	else
@@ -3059,6 +3525,11 @@ static int _add_link_job(Target target) {
 
 	if(_g_verbose)
 		_log_cmdline(&cmdLine);
+
+	/* Targets named with a directory are created in a subdirectory of the config directory */
+	pathBuffer.len = 0;
+	_check(_make_target_filepath(_cstr(target->name), target->type, &pathBuffer));
+	_check(_create_directory(_path_without_file(_str(pathBuffer.data, pathBuffer.len)), -1, NONE));
 
 	target->_linkState = Linking;
 
@@ -3166,6 +3637,30 @@ static int _build(void) {
 		}
 	}
 
+	/* Every target that is built needs sources, the toolchains fail with errors that don't name the target otherwise */
+	for(i = 0; i < _g_targetCount; ++i) {
+		Target target = &_g_targets[i];
+		int    j;
+
+		if(target->_skipBuild)
+			continue;
+
+		for(j = 0; j < _g_sourceCount; ++j) {
+			if(_g_sources[j].target == target)
+				break;
+		}
+
+		if(j == _g_sourceCount) {
+			_log_err(_s("Target '"), -1, NONE);
+			_log_raw(_cstr(target->name));
+			_log_raw(_s("' has no sources"));
+			exitCode = 1;
+		}
+	}
+
+	if(exitCode != 0)
+		return exitCode;
+
 	for(i = 0; i < _g_sourceCount; ++i) {
 		_source*  source = &_g_sources[i];
 
@@ -3183,35 +3678,54 @@ static int _build(void) {
 
 	_check(_wait_jobs());
 
-	/* Nothing links against objects that failed to compile */
-	if(_g_jobError != 0)
-		return _g_jobError;
-
 	/*
 	 * Link. A target is linked as soon as every target it links against is done, so targets which don't depend on each
 	 * other link in parallel. Skipped targets count as done; their artifacts are expected to exist.
-	 * Unlike a compile error a failed link ends the stage, the targets linking against the failed one would fail too.
+	 * A target with compile errors isn't linked, and neither is anything that links against a target that failed, but
+	 * all other targets still are.
 	 */
-	for(i = 0; i < _g_targetCount; ++i)
-		_g_targets[i]._linkState = _g_targets[i]._skipBuild ? Linked : NotLinked;
+	for(i = 0; i < _g_targetCount; ++i) {
+		Target target = &_g_targets[i];
+
+		if(target->_skipBuild)
+			target->_linkState = Linked;
+		else if(target->_compileFailed)
+			target->_linkState = LinkFailed;
+		else
+			target->_linkState = NotLinked;
+	}
 
 	for(;;) {
-		_bool started = false;
+		_bool started = false; /* Or otherwise made progress */
 		_bool pending = false;
 
 		for(i = 0; i < _g_targetCount; ++i) {
 			Target target = &_g_targets[i];
+			Target failedDependency;
 
-			if(target->_linkState == Linked)
+			if(target->_linkState == Linked || target->_linkState == LinkFailed)
 				continue;
 
 			pending = true;
 
-			if(target->_linkState == Linking || !_link_dependencies_done(target))
+			if(target->_linkState == Linking)
 				continue;
 
-			if(_g_jobError != 0)
-				break;
+			failedDependency = _failed_link_dependency(target);
+
+			if(failedDependency != NONE) {
+				_log_msg(_s("Not linking "), -1, NONE);
+				_log_raw(_cstr(target->name));
+				_log_raw(_s(" because "));
+				_log_raw(_cstr(failedDependency->name));
+				_log_raw(_s(" failed"));
+				target->_linkState = LinkFailed;
+				started            = true;
+				continue;
+			}
+
+			if(!_link_dependencies_done(target))
+				continue;
 
 			exitCode = _add_link_job(target);
 
@@ -3223,15 +3737,28 @@ static int _build(void) {
 			started = true;
 		}
 
-		if(!pending || _g_jobError != 0)
+		if(!pending)
 			break;
 
-		if(!started) /* Otherwise a target which didn't need linking may have unblocked one scanned before it */
+		if(!started) { /* Otherwise a target which didn't need linking may have unblocked one scanned before it */
+			if(_g_jobCount == 0) {
+				/* Nothing is running that could unblock the pending targets */
+				for(i = 0; i < _g_targetCount; ++i) {
+					if(_g_targets[i]._linkState == NotLinked) {
+						_log_err(_s("Target '"), -1, NONE);
+						_log_raw(_cstr(_g_targets[i].name));
+						_log_raw(_s("' can't be linked because its dependencies never finished linking"));
+					}
+				}
+
+				return 1;
+			}
+
 			_check(_wait_any_job());
+		}
 	}
 
-	_check(_wait_jobs()); /* The jobs still running after a failed link */
-
+	/* A compile or link error */
 	if(_g_jobError != 0)
 		return _g_jobError;
 
@@ -3241,6 +3768,38 @@ static int _build(void) {
 	return 0;
 }
 
+#ifdef OS_POSIX
+/*
+ * Path of the running executable. argv0 is the fallback if the system can't tell.
+ */
+static int _get_exe_path(const char* argv0, char* buffer) {
+#ifdef OS_MACOS
+	_uint size = MAX_PATH;
+
+	if(_NSGetExecutablePath(buffer, &size) == 0)
+		return 0;
+#else
+	const int len = (int)readlink("/proc/self/exe", buffer, MAX_PATH - 1);
+
+	if(len > 0 && len < MAX_PATH - 1) { /* A full buffer may have been truncated */
+		buffer[len] = '\0';
+		return 0;
+	}
+#endif
+
+	if(argv0 != NONE) {
+		const str argv0Str = _cstr(argv0);
+
+		if(argv0Str.len < MAX_PATH && _str_contains(argv0Str, _s("/"))) {
+			mem_copy(buffer, argv0, argv0Str.len + 1);
+			return 0;
+		}
+	}
+
+	return 1;
+}
+#endif
+
 static int _rebuild_if_needed(const char* srcFile, int argc, char** argv, _bool* didRebuild) {
 	static _pathbuffer tmpBuildDirBuffer;
 	const str          prevBuildDir = _g_buildDir;
@@ -3248,11 +3807,13 @@ static int _rebuild_if_needed(const char* srcFile, int argc, char** argv, _bool*
 	char               targetNameBuffer[64];
 	Target             target;
 	_source*           source;
-	char               quotedSrcFileBuffer[MAX_PATH + 3];
-	const str          srcFileStr = _cstr(srcFile);
-	str                targetName = _file_without_path(_file_basename(srcFileStr));
+	_targetsourcesdata sourcesData;
+	const str          srcFileName = _file_without_path(_cstr(srcFile));
+	str                targetName  = _file_basename(srcFileName);
 #ifdef OS_WINDOWS
 	_wchar             wExePathBuffer[MAX_PATH];
+#else
+	char               exePathBuffer[MAX_PATH];
 #endif
 
 	if(targetName.len >= (int)sizeof(targetNameBuffer) - 1) {
@@ -3268,20 +3829,10 @@ static int _rebuild_if_needed(const char* srcFile, int argc, char** argv, _bool*
 	if(!target)
 		return 1;
 
-	/*
-	 * target_sources parses its argument as a list, so the path is quoted to keep it in one piece if it contains spaces.
-	 * __FILE__ is whatever path the compiler was given, e.g. an absolute one when the build program rebuilt itself.
-	 */
-	if(srcFileStr.len + 2 >= (int)sizeof(quotedSrcFileBuffer)) {
-		_log_err(_s("Build project file path too long"), -1, NONE);
-		return 1;
-	}
-
-	quotedSrcFileBuffer[0] = '"';
-	mem_copy(quotedSrcFileBuffer + 1, srcFileStr.data, srcFileStr.len);
-	quotedSrcFileBuffer[srcFileStr.len + 1] = '"';
-	quotedSrcFileBuffer[srcFileStr.len + 2] = '\0';
-	_check(_target_sources(target, NONE, quotedSrcFileBuffer, -1, NONE));
+	/* The target's project dir is already the directory of __FILE__, so only the file name is added */
+	sourcesData.target = target;
+	sourcesData.dir    = _emptyString;
+	_check(_target_source_callback(srcFileName, &sourcesData, -1, NONE));
 
 	source = &_g_sources[_g_sourceCount - 1];
 	target->compileOpt.optimizations = OptimizeSpeed;
@@ -3297,6 +3848,13 @@ static int _rebuild_if_needed(const char* srcFile, int argc, char** argv, _bool*
 	}
 
 	_win32_get_lastmodified(wExePathBuffer, &target->_lastModified);
+#else
+	if(_get_exe_path(argv[0], exePathBuffer) != 0) {
+		_log_err(_s("Failed to get the path of the build program"), -1, NONE);
+		return 1;
+	}
+
+	_posix_get_lastmodified(exePathBuffer, &target->_lastModified);
 #endif
 
 	/*
@@ -3309,11 +3867,12 @@ static int _rebuild_if_needed(const char* srcFile, int argc, char** argv, _bool*
 	_g_buildDir = _str(tmpBuildDirBuffer.data, tmpBuildDirBuffer.len);
 	_g_config   = Release;
 
-	if(!_source_up_to_date(source, target->_lastModified, false)) {
-#ifdef OS_WINDOWS
+	if(!_source_up_to_date(source, target->_lastModified)) {
 		_pathbuffer pathBuffer;
-		_wchar      wTmpExePathBuffer[MAX_PATH];
 		str         artifactPath;
+#ifdef OS_WINDOWS
+		_wchar      wTmpExePathBuffer[MAX_PATH];
+#endif
 
 		_g_incremental       = false;
 		_g_targetsToBuild[0] = targetNameBuffer;
@@ -3323,15 +3882,17 @@ static int _rebuild_if_needed(const char* srcFile, int argc, char** argv, _bool*
 
 		_check(_create_directory(_g_buildDir, -1, NONE));
 
+		pathBuffer.len = 0;
+		_check(_make_target_filepath(targetName, target->type, &pathBuffer));
+		artifactPath = _str(pathBuffer.data, pathBuffer.len);
+		_check(_create_directory(_path_without_file(artifactPath), -1, NONE));
+
+#ifdef OS_WINDOWS
 		/*
 		 * Windows doesn't allow deleting the currently running executable but moving the file is fine.
 		 * It is moved to a file in the build directory with the .old extension so the compiler can create the new executable in place.
 		 */
 
-		pathBuffer.len = 0;
-		_check(_make_target_filepath(targetName, target->type, &pathBuffer));
-		artifactPath = _str(pathBuffer.data, pathBuffer.len);
-		_check(_create_directory(_path_without_file(artifactPath), -1, NONE));
 		_check(_path_append_raw(_s(".old"), &pathBuffer));
 		_check(_win32_assemble_path(_str(pathBuffer.data, pathBuffer.len), wTmpExePathBuffer));
 
@@ -3340,11 +3901,17 @@ static int _rebuild_if_needed(const char* srcFile, int argc, char** argv, _bool*
 			_log_raw(_str(pathBuffer.data, pathBuffer.len));
 			return (int)GetLastError();
 		}
-#endif
 
-		_check(_build());
+		if(_build() != 0) {
+			/* Restore the old executable so the build program can still be run after fixing the error */
+			if(!MoveFileExW(wTmpExePathBuffer, wExePathBuffer, 0x1 | 0x8)) { /* MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH */
+				_log_err(_s("Failed to restore build executable from "), -1, NONE);
+				_log_raw(_str(pathBuffer.data, pathBuffer.len));
+			}
 
-#ifdef OS_WINDOWS
+			return 1;
+		}
+
 		/*
 		 * After the build, move the newly created executable back to the old location.
 		 */
@@ -3355,6 +3922,11 @@ static int _rebuild_if_needed(const char* srcFile, int argc, char** argv, _bool*
 			_log_err(_s("Failed to move build executable to final location"), -1, NONE);
 			return (int)GetLastError();
 		}
+#else
+		_check(_build());
+
+		/* The copy replaces the file instead of writing into it, so it doesn't matter that the old one is running */
+		_check(_copy_file(artifactPath, _cstr(exePathBuffer), -1, NONE));
 #endif
 
 		*didRebuild = true;
@@ -3374,6 +3946,14 @@ static int _rebuild_if_needed(const char* srcFile, int argc, char** argv, _bool*
 				if(_str_ieq(argStr, _s("--incremental")))
 					continue;
 
+#ifdef OS_POSIX
+				/* The program may have been started through the PATH, the path that was found works from every directory */
+				if(i == 0) {
+					_check(_cmdline_add_arg(_cstr(exePathBuffer), &cmdLine));
+					continue;
+				}
+#endif
+
 				_check(_cmdline_add_arg(argStr, &cmdLine));
 			}
 
@@ -3385,10 +3965,11 @@ static int _rebuild_if_needed(const char* srcFile, int argc, char** argv, _bool*
 				return _g_jobError;
 		}
 	} else {
-		_g_buildDir = prevBuildDir;
-		_g_config   = prevConfig;
 		*didRebuild = false;
 	}
+
+	_g_buildDir = prevBuildDir;
+	_g_config   = prevConfig;
 
 	--_g_targetCount;
 	--_g_sourceCount;
@@ -3447,7 +4028,7 @@ static int _init(void) {
 	mem_fill(&systemInfo, 0, sizeof(systemInfo));
 	GetSystemInfo(&systemInfo);
 
-	_g_maxJobs           = (int)systemInfo.dwNumberOfProcessors;
+	_g_maxJobs           = systemInfo.dwNumberOfProcessors > MAX_JOBS ? MAX_JOBS : (int)systemInfo.dwNumberOfProcessors;
 	_g_win32StdoutHandle = GetStdHandle(0xfffffff5);
 
 	if(_g_win32Argc >= _array_count(_g_win32Argv)) {
@@ -3472,6 +4053,23 @@ static int _init(void) {
 
 	_g_cwd.data = _g_cwdBuffer;
 	_g_cwd.len  = WideCharToMultiByte(CP_UTF8, 0, _g_win32Cwd, _g_win32CwdLen, _g_cwdBuffer, MAX_PATH, NONE, NONE);
+#else
+	long numCpus = sysconf(_SC_NPROCESSORS_ONLN);
+	int  cwdLen;
+
+	if(numCpus > 0)
+		_g_maxJobs = numCpus > MAX_JOBS ? MAX_JOBS : (int)numCpus;
+
+	if(getcwd(_g_cwdBuffer, MAX_PATH - 1) == NONE)
+		return errno != 0 ? errno : 1;
+
+	cwdLen = (int)_cstr(_g_cwdBuffer).len;
+
+	if(cwdLen == 0 || !is_pathsep(_g_cwdBuffer[cwdLen - 1]))
+		_g_cwdBuffer[cwdLen++] = '/';
+
+	_g_cwd.data = _g_cwdBuffer;
+	_g_cwd.len  = cwdLen;
 #endif
 
 	return 0;
@@ -3484,6 +4082,8 @@ static _noreturn void _deinit_and_exit(int exitCode) {
 	log_flush();
 #ifdef OS_WINDOWS
 	ExitProcess((_uint)exitCode);
+#else
+	_exit(exitCode);
 #endif
 }
 
@@ -3538,7 +4138,7 @@ static int _parse_args(int argc, char** argv) {
 
 					if(argLen > 2) {
 						buildDir = arg + 2;
-					} else {
+					} else if(i + 1 < argc) {
 						buildDir = argv[i + 1];
 						++i;
 					}
