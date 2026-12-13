@@ -2350,9 +2350,15 @@ static int _cmdline_add_compile_options(const _source* source, const _compileopt
 	_check(_cmdline_combine(cmdLine, &overrides->_flags));
 
 	if(source->kind == CSrc)
+	{
+		_check(_cmdline_combine(cmdLine, &defaults->_cFlags));
 		_check(_cmdline_combine(cmdLine, &overrides->_cFlags));
+	}
 	else if(source->kind == CppSrc)
+	{
+		_check(_cmdline_combine(cmdLine, &defaults->_cppFlags));
 		_check(_cmdline_combine(cmdLine, &overrides->_cppFlags));
+	}
 
 	return 0;
 }
