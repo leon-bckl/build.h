@@ -314,7 +314,7 @@ static str             _g_installDirBase;   /* Directory of the project file tha
 static str             _g_projectFileDir;   /* Directory of the current project file (begin_project) */
 static str             _g_currentProjectDir;
 static _bool           _g_verbose     = false;
-static _bool           _g_incremental = false;
+static _bool           _g_incremental = true;
 static _bool           _g_install     = false;
 static int             _g_maxJobs     = 1;
 static int             _g_jobError    = 0; /* Exit code of the last job that failed, 0 while none has */
@@ -3948,10 +3948,6 @@ static int _rebuild_if_needed(const char* srcFile, int argc, char** argv, _bool*
 			for(i = 0; i < argc; ++i) {
 				const str argStr = _cstr(argv[i]);
 
-				/* Project file has changed so don't do an incremental build even if it was requested */
-				if(_str_ieq(argStr, _s("--incremental")))
-					continue;
-
 #ifdef OS_POSIX
 				/* The program may have been started through the PATH, the path that was found works from every directory */
 				if(i == 0) {
@@ -3962,6 +3958,9 @@ static int _rebuild_if_needed(const char* srcFile, int argc, char** argv, _bool*
 
 				_check(_cmdline_add_arg(argStr, &cmdLine));
 			}
+
+			/* Project file has changed so always do a clean build */
+			_check(_cmdline_add_arg(_s("--clean"), &cmdLine));
 
 			_log_raw(_s("\n"));
 			_check(_add_job(&cmdLine, _g_cwd, false, NONE, NONE));
@@ -4170,8 +4169,8 @@ static int _parse_args(int argc, char** argv) {
 					} else if(_str_ieq(argStr, _s("--profiling"))) {
 						_g_config = Profiling;
 						break;
-					} else if(_str_ieq(argStr, _s("--incremental"))) {
-						_g_incremental = true;
+					} else if(_str_ieq(argStr, _s("--clean"))) {
+						_g_incremental = false;
 						break;
 					} else if(_str_ieq(argStr, _s("--install"))) {
 						_g_install = true;

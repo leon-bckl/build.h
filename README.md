@@ -40,7 +40,7 @@ The following arguments can be used when calling the compiled build system execu
   - `<build dir>/<config>/<target>.<ext>` for binaries, import libraries and linker pdbs
   - `<build dir>/<config>/.obj/<target>/<source path>.obj` (`.o` with clang and gcc) for object files, where the source path is relative to the target's project directory. `..` segments become `__`, so object files always stay inside the build directory.
 - `--install` copies the built targets to their install directory.
-- `--incremental` only compiles the source files that have changed by looking at their last-modified timestamp and comparing it against the compiled object file. Changes in headers are also tracked.
+- `--clean` do a clean rebuild of everything, even if the files are not out-of-date.
 - `<target>` (without `-`) only builds the target with that name and its dependencies. Multiple targets can be specified.
 
 ## Targets
