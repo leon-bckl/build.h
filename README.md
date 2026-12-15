@@ -39,7 +39,6 @@ The following arguments can be used when calling the compiled build system execu
 - `-b<dirname>` specifies the build directory where the artifacts are created. By default it is `./.build`. Each config gets its own subdirectory (`dbg`, `rel`, `prf`), so artifacts of different configs never mix:
   - `<build dir>/<config>/<target>.<ext>` for binaries, import libraries and linker pdbs
   - `<build dir>/<config>/.obj/<target>/<source path>.obj` (`.o` with clang and gcc) for object files, where the source path is relative to the target's project directory. `..` segments become `__`, so object files always stay inside the build directory.
-- `--install` copies the built targets to their install directory.
 - `--clean` do a clean rebuild of everything, even if the files are not out-of-date.
 - `<target>` (without `-`) only builds the target with that name and its dependencies. Multiple targets can be specified.
 
@@ -73,7 +72,7 @@ The directory must stay valid until the build has finished, like the lists thems
 
 Static libraries aren't linked: they are created by the librarian (`lib`, `llvm-ar` or `ar`), which gets the flags from `lib_flags`/`target_lib_flags` instead of `link_flags`/`target_link_flags`. With MSVC, objects compiled with `/GL` need `lib_flags("/LTCG")`.
 
-With `--install`, targets are copied to the directory set by `install_directory` or `target_install_directory`. A relative install directory is relative to the directory of the project file that sets it. Static libraries are only installed if they have their own `target_install_directory`.
+Targets are copied to the directory set by `install_directory` or `target_install_directory` if one of them is non-empty. A relative install directory is relative to the directory of the project file that sets it. Static libraries are only installed if they have their own `target_install_directory`.
 
 ## Lists
 

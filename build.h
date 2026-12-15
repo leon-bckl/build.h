@@ -168,7 +168,7 @@ typedef int            _bool;
 typedef struct {
 	const char* data;
 	int         len;
-} str;
+} _str;
 
 typedef enum {
 	Debug,
@@ -256,9 +256,9 @@ typedef struct _target* Target;
 
 struct _target {
 	const char*     name;
-	str             projectDir;
-	str             installDir;
-	str             installDirBase; /* Directory of the project file that set installDir */
+	_str            projectDir;
+	_str            installDir;
+	_str            installDirBase; /* Directory of the project file that set installDir */
 	_artifact_type  type;
 	_compileoptions compileOpt;
 	_linkoptions    linkOpt;
@@ -279,8 +279,8 @@ typedef enum {
 
 typedef struct {
 	Target      target;
-	str         dir; /* Directory that fileName is relative to, from target_sources */
-	str         fileName;
+	_str        dir; /* Directory that fileName is relative to, from target_sources */
+	_str        fileName;
 	_sourcekind kind;
 	int         compiled;
 	_filetime   lastModified;
@@ -306,21 +306,20 @@ typedef struct {
 
 _buildconfig           _g_config = Debug;
 
-static const str       _emptyString = {NONE, 0};
+static const _str      _emptyString = {NONE, 0};
 
-static str             _g_buildDir;
-static str             _g_installDir;
-static str             _g_installDirBase;   /* Directory of the project file that set _g_installDir */
-static str             _g_projectFileDir;   /* Directory of the current project file (begin_project) */
-static str             _g_currentProjectDir;
+static _str            _g_buildDir;
+static _str            _g_installDir;
+static _str            _g_installDirBase;   /* Directory of the project file that set _g_installDir */
+static _str            _g_projectFileDir;   /* Directory of the current project file (begin_project) */
+static _str            _g_currentProjectDir;
 static _bool           _g_verbose     = false;
 static _bool           _g_incremental = true;
-static _bool           _g_install     = false;
 static int             _g_maxJobs     = 1;
 static int             _g_jobError    = 0; /* Exit code of the last job that failed, 0 while none has */
 
 static char            _g_cwdBuffer[MAX_PATH];
-static str             _g_cwd;
+static _str            _g_cwd;
 
 static struct _target  _g_targets[MAX_TARGETS];
 static struct _target  _g_emptyTarget; /* Zero initialized, used to reset reused target slots */
@@ -646,7 +645,7 @@ static void _win32_get_lastmodified(const _wchar* filePath, _filetime* fileTime)
 #ifdef OS_POSIX
 
 /* Paths are used as they are, relative ones are relative to the working directory like everywhere else */
-static int _posix_assemble_path(str path, char* buffer) {
+static int _posix_assemble_path(_str path, char* buffer) {
 	if(path.len >= MAX_PATH)
 		return 1;
 
@@ -667,7 +666,7 @@ static int _posix_write_all(int fd, const char* data, int len) {
 	int written = 0;
 
 	while(written < len) {
-		const int result = (int)write(fd, data + written, len - written);
+		const int result = (int)write(fd, data + written, (size_t)(len - written));
 
 		if(result < 0 && errno == EINTR)
 			continue;
@@ -686,7 +685,7 @@ static int _posix_read(int fd, char* buffer, int len) {
 	int result;
 
 	do {
-		result = (int)read(fd, buffer, len);
+		result = (int)read(fd, buffer, (size_t)len);
 	} while(result < 0 && errno == EINTR);
 
 	return result;
@@ -726,19 +725,19 @@ static int str_len(const char* s) {
 	return len;
 }
 
-static str _str(const char* s, int len) {
-	str result;
+static _str _make_str(const char* s, int len) {
+	_str result;
 	result.data = s;
 	result.len  = len;
 	return result;
 }
-#define _s(str) _str(str, sizeof(str) - 1)
+#define _s(str) _make_str(str, sizeof(str) - 1)
 
-static str _cstr(const char* cstr) {
-	return _str(cstr, str_len(cstr));
+static _str _cstr(const char* cstr) {
+	return _make_str(cstr, str_len(cstr));
 }
 
-static _bool _str_eq(str s1, str s2) {
+static _bool _str_eq(_str s1, _str s2) {
 	int i;
 
 	if(s1.len != s2.len)
@@ -752,7 +751,7 @@ static _bool _str_eq(str s1, str s2) {
 	return 1;
 }
 
-static _bool _str_ieq(str s1, str s2) {
+static _bool _str_ieq(_str s1, _str s2) {
 	int i;
 
 	if(s1.len != s2.len)
@@ -770,25 +769,25 @@ static _bool str_ieq(const char* s1, const char* s2) {
 	return _str_ieq(_cstr(s1), _cstr(s2));
 }
 
-static _bool _str_contains(str s, str sub) {
+static _bool _str_contains(_str s, _str sub) {
 	int i;
 
 	for(i = 0; i + sub.len <= s.len; ++i) {
-		if(_str_eq(_str(s.data + i, sub.len), sub))
+		if(_str_eq(_make_str(s.data + i, sub.len), sub))
 			return 1;
 	}
 
 	return 0;
 }
 
-static str _str_left(str s, int count) {
+static _str _str_left(_str s, int count) {
 	if(count < s.len)
 		s.len = count;
 
 	return s;
 }
 
-static str _str_right(str s, int count) {
+static _str _str_right(_str s, int count) {
 	if(count < s.len) {
 		s.data += s.len - count;
 		s.len   = count;
@@ -797,7 +796,7 @@ static str _str_right(str s, int count) {
 	return s;
 }
 
-static _bool _str_prefix(str s, str start) {
+static _bool _str_prefix(_str s, _str start) {
 	if(start.len > s.len)
 		return 0;
 
@@ -808,7 +807,7 @@ static _bool str_prefix(const char* s, const char* start) {
 	return _str_prefix(_cstr(s), _cstr(start));
 }
 
-static _bool _str_iprefix(str s, str start) {
+static _bool _str_iprefix(_str s, _str start) {
 	if(start.len > s.len)
 		return 0;
 
@@ -819,7 +818,7 @@ static _bool str_iprefix(const char* s, const char* start) {
 	return _str_iprefix(_cstr(s), _cstr(start));
 }
 
-static _bool _str_suffix(str s, str start) {
+static _bool _str_suffix(_str s, _str start) {
 	if(start.len > s.len)
 		return 0;
 
@@ -830,7 +829,7 @@ static _bool str_suffix(const char* s, const char* start) {
 	return _str_suffix(_cstr(s), _cstr(start));
 }
 
-static _bool _str_isuffix(str s, str start) {
+static _bool _str_isuffix(_str s, _str start) {
 	if(start.len > s.len)
 		return 0;
 
@@ -841,7 +840,7 @@ static _bool str_isuffix(const char* s, const char* start) {
 	return _str_isuffix(_cstr(s), _cstr(start));
 }
 
-static int _str_to_int(str s) {
+static int _str_to_int(_str s) {
 	const char* c     = s.data;
 	const char* end   = s.data + s.len;
 	int         isNeg = 0;
@@ -870,7 +869,7 @@ static int _str_to_int(str s) {
 	return val;
 }
 
-static str _int_to_string(int intValue, char* buffer) {
+static _str _int_to_string(int intValue, char* buffer) {
 	int   digitCount = 1;
 	int   i          = 10;
 	char* dest       = buffer;
@@ -888,16 +887,16 @@ static str _int_to_string(int intValue, char* buffer) {
 		intValue /= 10;
 	}
 
-	return _str(buffer, digitCount);
+	return _make_str(buffer, digitCount);
 }
 
 /*
  * Path functions
  */
 
-static void _log_err(str msg, int line, const char* file);
+static void _log_err(_str msg, int line, const char* file);
 
-static int _path_append_raw(str s, _pathbuffer* buffer) {
+static int _path_append_raw(_str s, _pathbuffer* buffer) {
 	int i;
 
 	if(buffer->len + s.len > MAX_PATH) {
@@ -913,7 +912,7 @@ static int _path_append_raw(str s, _pathbuffer* buffer) {
 	return 0;
 }
 
-static int _path_add_segment(str s, _pathbuffer* buffer) {
+static int _path_add_segment(_str s, _pathbuffer* buffer) {
 	const int hasPathSep = s.len > 0 && is_pathsep(s.data[s.len - 1]);
 
 	_check(_path_append_raw(s, buffer));
@@ -927,7 +926,7 @@ static int _path_add_segment(str s, _pathbuffer* buffer) {
 	return 0;
 }
 
-static _bool _path_is_abs(str path) {
+static _bool _path_is_abs(_str path) {
 #ifdef OS_WINDOWS
 	return path.len >= 2 && ascii_isalpha(path.data[0]) && path.data[1] == ':';
 #else
@@ -942,7 +941,7 @@ static _bool path_is_abs(const char* path) {
 /*
  * Adds a project directory to a path. A relative project directory is relative to the working directory
  */
-static int _path_add_project_dir(str projectDir, _pathbuffer* buffer) {
+static int _path_add_project_dir(_str projectDir, _pathbuffer* buffer) {
 	if(!_path_is_abs(projectDir))
 		_check(_path_add_segment(_g_cwd, buffer));
 
@@ -960,7 +959,7 @@ static char _normalized_path_char(int c) {
 #endif
 }
 
-static _bool _path_eq(str path1, str path2) {
+static _bool _path_eq(_str path1, _str path2) {
 	int i;
 
 	if(path1.len != path2.len)
@@ -978,7 +977,7 @@ static _bool path_eq(const char* path1, const char* path2) {
 	return _path_eq(_cstr(path1), _cstr(path2));
 }
 
-static _bool _path_prefix(str path, str start) {
+static _bool _path_prefix(_str path, _str start) {
 	if(start.len > path.len)
 		return 0;
 
@@ -989,7 +988,7 @@ static _bool path_prefix(const char* path, const char* start) {
 	return _path_prefix(_cstr(path), _cstr(start));
 }
 
-static str _file_without_path(str filePath) {
+static _str _file_without_path(_str filePath) {
 	int i = filePath.len;
 
 	while(i > 0 && !is_pathsep(filePath.data[i - 1]))
@@ -1001,13 +1000,13 @@ static str _file_without_path(str filePath) {
 	return filePath;
 }
 
-static str _path_without_file(str filePath) {
+static _str _path_without_file(_str filePath) {
 	while(filePath.len > 0 && !is_pathsep(filePath.data[filePath.len - 1]))
 		--filePath.len;
 
 	return filePath;
 }
-static str _file_basename(str fileName) {
+static _str _file_basename(_str fileName) {
 	int i = fileName.len - 1;
 
 	while(i > 0) {
@@ -1025,12 +1024,12 @@ static str _file_basename(str fileName) {
 	return fileName;
 }
 
-static str _file_ext(str fileName) {
+static _str _file_ext(_str fileName) {
 	int i = fileName.len - 1;
 
 	while(i > 0) {
 		if(fileName.data[i] == '.')
-			return _str(fileName.data + i, fileName.len - i);
+			return _make_str(fileName.data + i, fileName.len - i);
 
 		if(is_pathsep(fileName.data[i]))
 			break;
@@ -1058,12 +1057,12 @@ static void log_flush(void) {
 	}
 }
 
-static void _log_raw(str msg) {
+static void _log_raw(_str msg) {
 	if(msg.len > 0)
 		_g_logAtNewline = msg.data[msg.len - 1] == '\n';
 
 	while(msg.len > 0) {
-		const int freeSize = sizeof(_g_logBuffer) - _g_logBufferLen;
+		const int freeSize = (int)sizeof(_g_logBuffer) - _g_logBufferLen;
 		int       copySize = msg.len;
 
 		if(msg.len > freeSize)
@@ -1086,7 +1085,7 @@ static void log_raw(const char* msg) {
 	_log_raw(_cstr(msg));
 }
 
-static void _log_msg(str msg, int line, const char* file) {
+static void _log_msg(_str msg, int line, const char* file) {
 	if(!_g_logAtNewline)
 		_log_raw(_s("\n"));
 
@@ -1103,7 +1102,7 @@ static void _log_msg(str msg, int line, const char* file) {
 }
 #define log_msg(msg) _log_msg(_cstr(msg), _g_verbose ? __LINE__ : -1, __FILE__)
 
-static void _log_err(str msg, int line, const char* file) {
+static void _log_err(_str msg, int line, const char* file) {
 	_log_msg(_s("ERROR: "), line, file);
 	_log_raw(msg);
 }
@@ -1113,7 +1112,7 @@ static void _log_err(str msg, int line, const char* file) {
  * Filesystem
  */
 
-static int _create_directory(str path, int line, const char* file) {
+static int _create_directory(_str path, int line, const char* file) {
 #ifdef OS_WINDOWS
 	typedef _wchar _pathchar;
 #else
@@ -1172,7 +1171,7 @@ error:
 
 #define create_directory(path) _check(_create_directory(_cstr(path), __LINE__, __FILE__))
 
-static int _copy_file(str src, str dst, int line, const char* file) {
+static int _copy_file(_str src, _str dst, int line, const char* file) {
 #ifdef OS_WINDOWS
 	_wchar srcBuffer[MAX_PATH];
 	_wchar dstBuffer[MAX_PATH];
@@ -1202,7 +1201,7 @@ static int _copy_file(str src, str dst, int line, const char* file) {
 	_check(_create_directory(_path_without_file(dst), -1, NONE));
 	_check(_posix_assemble_path(src, srcBuffer));
 	_check(_posix_assemble_path(dst, finalPath));
-	_check(_posix_assemble_path(_str(tmpPath.data, tmpPath.len), dstBuffer));
+	_check(_posix_assemble_path(_make_str(tmpPath.data, tmpPath.len), dstBuffer));
 
 	srcFd = open(srcBuffer, O_RDONLY);
 
@@ -1258,7 +1257,7 @@ error:
 /*
  * Deletes a file if it exists
  */
-static int _delete_file(str path) {
+static int _delete_file(_str path) {
 #ifdef OS_WINDOWS
 	_wchar pathBuffer[MAX_PATH];
 
@@ -1278,7 +1277,7 @@ static int _delete_file(str path) {
  * ParseList
  */
 
-static int _parse_list(const char* list, int(*callback)(str, void*, int, const char*), void* userData, int line, const char* file) {
+static int _parse_list(const char* list, int(*callback)(_str, void*, int, const char*), void* userData, int line, const char* file) {
 	const char* start;
 	const char* c;
 
@@ -1314,7 +1313,7 @@ static int _parse_list(const char* list, int(*callback)(str, void*, int, const c
 				++c;
 		}
 
-		callbackResult = callback(_str(start, (int)(c - start)), userData, line, file);
+		callbackResult = callback(_make_str(start, (int)(c - start)), userData, line, file);
 
 		if(callbackResult != 0)
 			return callbackResult;
@@ -1330,7 +1329,7 @@ static int _parse_list(const char* list, int(*callback)(str, void*, int, const c
  * Target
  */
 
-static Target _find_target(str name) {
+static Target _find_target(_str name) {
 	int i;
 
 	for(i = 0; i < _g_targetCount; ++i) {
@@ -1361,7 +1360,7 @@ static Target _get_target(const void* targetOrTargetName, int line, const char* 
 	return target;
 }
 
-static void _get_lastmodified(str filePath, _filetime* fileTime) {
+static void _get_lastmodified(_str filePath, _filetime* fileTime) {
 #ifdef OS_WINDOWS
 	_wchar wPath[MAX_PATH];
 	_win32_assemble_path(filePath, wPath);
@@ -1397,14 +1396,14 @@ static int _assemble_source_path(const _source* source, _pathbuffer* pathBuffer)
 
 typedef struct {
 	Target target;
-	str    dir;
+	_str   dir;
 } _targetsourcesdata;
 
-static int _target_source_callback(str fileName, void* userData, int line, const char* file) {
+static int _target_source_callback(_str fileName, void* userData, int line, const char* file) {
 	_pathbuffer               pathBuffer;
 	const _targetsourcesdata* data    = (const _targetsourcesdata*)userData;
 	const Target              target  = data->target;
-	const str                 fileExt = _file_ext(fileName);
+	const _str                fileExt = _file_ext(fileName);
 	_source*                  source;
 
 	if(_g_sourceCount >= MAX_SOURCES) {
@@ -1446,7 +1445,7 @@ static int _target_source_callback(str fileName, void* userData, int line, const
 
 	pathBuffer.len = 0;
 	_check(_assemble_source_path(source, &pathBuffer));
-	_get_lastmodified(_str(pathBuffer.data, pathBuffer.len), &source->lastModified);
+	_get_lastmodified(_make_str(pathBuffer.data, pathBuffer.len), &source->lastModified);
 
 	++_g_sourceCount;
 
@@ -1481,7 +1480,7 @@ static int _target_sources(const void* targetOrTargetName, const char* dir, cons
  *   <build dir>/<config>/.obj/<target name>/<source path relative to project dir>.<obj ext>  (objects, compiler pdb)
  */
 
-static str _config_dirname(_buildconfig buildConfig) {
+static _str _config_dirname(_buildconfig buildConfig) {
 	switch(buildConfig) {
 	case Debug:
 		return _s("dbg");
@@ -1501,7 +1500,7 @@ static str _config_dirname(_buildconfig buildConfig) {
  * '.' segments are removed and '..' segments become '__'.
  * To keep the mapping unique, literal segments starting with '__' get an additional '_' prepended.
  */
-static int _path_append_build_rel(str path, _pathbuffer* buffer) {
+static int _path_append_build_rel(_str path, _pathbuffer* buffer) {
 	if(_path_is_abs(path)) {
 		if(_path_prefix(path, _g_cwd)) {
 			path.data += _g_cwd.len;
@@ -1519,10 +1518,10 @@ static int _path_append_build_rel(str path, _pathbuffer* buffer) {
 	}
 
 	while(path.len > 0) {
-		str   segment;
+		_str  segment;
 		_bool hasPathSep;
 
-		segment = _str(path.data, 0);
+		segment = _make_str(path.data, 0);
 
 		while(segment.len < path.len && !is_pathsep(path.data[segment.len]))
 			++segment.len;
@@ -1557,7 +1556,7 @@ static int _make_config_dirpath(_pathbuffer* buffer) {
 	return 0;
 }
 
-static str _artifact_file_ext(_artifact_type artifactType) {
+static _str _artifact_file_ext(_artifact_type artifactType) {
 	switch(artifactType) {
 	case ObjectFile:
 #ifdef COMPILER_MSVC
@@ -1596,13 +1595,24 @@ static str _artifact_file_ext(_artifact_type artifactType) {
 	}
 }
 
+static _str _target_file_basename(_str targetName, _artifact_type targetType) {
+	const _str fileName    = _file_without_path(targetName);
+	const _str ext         = _file_ext(fileName);
+	const _str artifactExt = _artifact_file_ext(targetType);
+
+	if(artifactExt.len > 0 && _str_ieq(ext, artifactExt))
+		return _file_basename(fileName);
+
+	return fileName;
+}
+
 /*
  * Output file of a target (binary or linker pdb)
  */
-static int _make_target_filepath(str targetName, _artifact_type artifactType, _pathbuffer* buffer) {
+static int _make_target_filepath(_str targetName, _artifact_type artifactType, _pathbuffer* buffer) {
 	_check(_make_config_dirpath(buffer));
 	_check(_path_append_build_rel(_path_without_file(targetName), buffer));
-	_check(_path_append_raw(_file_basename(_file_without_path(targetName)), buffer));
+	_check(_path_append_raw(_target_file_basename(targetName, artifactType), buffer));
 	_check(_path_append_raw(_artifact_file_ext(artifactType), buffer));
 
 	return 0;
@@ -1622,7 +1632,7 @@ static int _make_source_filepath(const _source* source, _artifact_type artifactT
 	_check(_path_add_segment(_s(".obj"), buffer));
 	_check(_path_append_build_rel(_cstr(source->target->name), buffer));
 	_check(_path_add_segment(_emptyString, buffer));
-	_check(_path_append_build_rel(_str(relPathBuffer.data, relPathBuffer.len), buffer));
+	_check(_path_append_build_rel(_make_str(relPathBuffer.data, relPathBuffer.len), buffer));
 	_check(_path_append_raw(_artifact_file_ext(artifactType), buffer));
 
 	return 0;
@@ -1664,7 +1674,7 @@ typedef struct {
 /*
  * Opens a file for reading or creates (truncates) it for writing. Returns NONE if that fails.
  */
-static void* _open_file(str path, _bool forWriting) {
+static void* _open_file(_str path, _bool forWriting) {
 #ifdef OS_WINDOWS
 	_wchar pathBuffer[MAX_PATH];
 	void*  handle;
@@ -1806,7 +1816,7 @@ static void _filewriter_flush(_filewriter* writer) {
 	writer->len = 0;
 }
 
-static void _filewriter_write(_filewriter* writer, str s) {
+static void _filewriter_write(_filewriter* writer, _str s) {
 	while(s.len > 0) {
 		int copySize = (int)sizeof(writer->buffer) - writer->len;
 
@@ -1845,7 +1855,7 @@ static _bool _source_has_depfile(const _source* source) {
 	return source->kind != RcSrc;
 }
 
-static void _depfile_write_path(_filewriter* writer, str path) {
+static void _depfile_write_path(_filewriter* writer, _str path) {
 	int i;
 
 	for(i = 0; i < path.len; ++i) {
@@ -1858,11 +1868,11 @@ static void _depfile_write_path(_filewriter* writer, str path) {
 		else if(c == '$')
 			_filewriter_write(writer, _s("$"));
 
-		_filewriter_write(writer, _str(&c, 1));
+		_filewriter_write(writer, _make_str(&c, 1));
 	}
 }
 
-static _bool _dependency_up_to_date(str dependency, str workingDir, _filetime artifactTime) {
+static _bool _dependency_up_to_date(_str dependency, _str workingDir, _filetime artifactTime) {
 	_pathbuffer pathBuffer;
 	_filetime   lastModified;
 
@@ -1875,7 +1885,7 @@ static _bool _dependency_up_to_date(str dependency, str workingDir, _filetime ar
 	if(_path_append_raw(dependency, &pathBuffer) != 0)
 		return false;
 
-	_get_lastmodified(_str(pathBuffer.data, pathBuffer.len), &lastModified);
+	_get_lastmodified(_make_str(pathBuffer.data, pathBuffer.len), &lastModified);
 
 	if(_filetime_is_zero(lastModified) || _filetime_is_newer(lastModified, artifactTime)) {
 		if(_g_verbose) {
@@ -1889,7 +1899,7 @@ static _bool _dependency_up_to_date(str dependency, str workingDir, _filetime ar
 	return true;
 }
 
-static _bool _depfile_up_to_date(str depFilePath, str workingDir, _filetime artifactTime) {
+static _bool _depfile_up_to_date(_str depFilePath, _str workingDir, _filetime artifactTime) {
 	_filereader reader;
 	char        token[MAX_PATH];
 	int         tokenLen = 0;
@@ -1941,7 +1951,7 @@ static _bool _depfile_up_to_date(str depFilePath, str workingDir, _filetime arti
 		}
 
 		if(c < 0 || (!isEscape && ascii_isspace(c))) {
-			if(tokenLen > 0 && !_dependency_up_to_date(_str(token, tokenLen), workingDir, artifactTime)) {
+			if(tokenLen > 0 && !_dependency_up_to_date(_make_str(token, tokenLen), workingDir, artifactTime)) {
 				result = false;
 				break;
 			}
@@ -1982,7 +1992,7 @@ static _bool _source_up_to_date(const _source* source, _filetime artifactTime) {
 	if(_make_depfile_path(source, &pathBuffer) != 0)
 		return false;
 
-	return _depfile_up_to_date(_str(pathBuffer.data, pathBuffer.len), source->target->projectDir, artifactTime);
+	return _depfile_up_to_date(_make_str(pathBuffer.data, pathBuffer.len), source->target->projectDir, artifactTime);
 }
 
 static _noreturn void _deinit_and_exit(int exitCode);
@@ -2016,7 +2026,7 @@ static Target _add_target(const char* name, _artifact_type type, int line, const
 	target->projectDir = _g_currentProjectDir;
 	target->type       = type;
 
-	_get_lastmodified(_str(pathBuffer.data, pathBuffer.len), &target->_lastModified);
+	_get_lastmodified(_make_str(pathBuffer.data, pathBuffer.len), &target->_lastModified);
 
 	return target;
 }
@@ -2029,7 +2039,7 @@ static Target _add_target(const char* name, _artifact_type type, int line, const
  * Executable names
  */
 
-static str _compiler_executable(_sourcekind sourceKind) {
+static _str _compiler_executable(_sourcekind sourceKind) {
 	switch(sourceKind) {
 	case CSrc:
 #ifdef COMPILER_MSVC
@@ -2068,7 +2078,7 @@ static str _compiler_executable(_sourcekind sourceKind) {
 	}
 }
 
-static str _linker_executable(_bool cpp) {
+static _str _linker_executable(_bool cpp) {
 #ifdef COMPILER_MSVC
 	(void)cpp;
 	return _s("cl");
@@ -2081,7 +2091,7 @@ static str _linker_executable(_bool cpp) {
 #endif
 }
 
-static str _librarian_executable(void) {
+static _str _librarian_executable(void) {
 #ifdef COMPILER_MSVC
 	return _s("lib");
 #elif defined(OS_WINDOWS) && defined(COMPILER_CLANG)
@@ -2107,7 +2117,7 @@ static void _log_cmdline(const _cmdlinebuffer* cmdLine) {
 	_log_msg(_emptyString, -1, NONE);
 
 	while(arg < end) {
-		const str argStr = _cstr(arg);
+		const _str argStr = _cstr(arg);
 
 		if(arg != cmdLine->buffer)
 			_log_raw(_s(" "));
@@ -2118,7 +2128,7 @@ static void _log_cmdline(const _cmdlinebuffer* cmdLine) {
 #endif
 }
 
-static int _cmdline_arg_push(str s, _cmdlinebuffer* cmdLine, int append) {
+static int _cmdline_arg_push(_str s, _cmdlinebuffer* cmdLine, int append) {
 #ifdef OS_WINDOWS
 	int needsEscape = s.len == 0 && !append; /* Escape empty arguments so they are not lost */
 	int i;
@@ -2228,7 +2238,7 @@ static int _cmdline_combine(_cmdlinebuffer* cmdLine, const _cmdlinebuffer* other
 	return 0;
 }
 
-static int _add_defines_callback(str defineStr, void* userData, int line, const char* file);
+static int _add_defines_callback(_str defineStr, void* userData, int line, const char* file);
 
 static int _cmdline_add_compile_options(const _source* source, const _compileoptions* defaults, const _compileoptions* overrides, _cmdlinebuffer* cmdLine) {
 	const _clanguageversion   cVersion      = overrides->cVersion != CDefault ? overrides->cVersion : defaults->cVersion;
@@ -2363,9 +2373,9 @@ static int _cmdline_add_compile_options(const _source* source, const _compileopt
 	return 0;
 }
 
-static int _build_compiler_cmdline(const _source* source, str objFilePath, _cmdlinebuffer* cmdLine) {
+static int _build_compiler_cmdline(const _source* source, _str objFilePath, _cmdlinebuffer* cmdLine) {
 	_pathbuffer pathBuffer;
-	const str   compiler = _compiler_executable(source->kind);
+	const _str  compiler = _compiler_executable(source->kind);
 
 	if(compiler.len == 0) {
 		_log_err(_s("No matching compiler executable could be identified for '"), -1, NONE);
@@ -2404,7 +2414,7 @@ static int _build_compiler_cmdline(const _source* source, str objFilePath, _cmdl
 		_check(_make_depfile_path(source, &pathBuffer));
 		_check(_cmdline_add_arg(_s("-MMD"), cmdLine)); /* System headers are left out, checking them on every build is slow (hundreds per C++ source) */
 		_check(_cmdline_add_arg(_s("-MF"), cmdLine));
-		_check(_cmdline_add_arg(_str(pathBuffer.data, pathBuffer.len), cmdLine));
+		_check(_cmdline_add_arg(_make_str(pathBuffer.data, pathBuffer.len), cmdLine));
 #endif
 	}
 
@@ -2423,7 +2433,7 @@ static int _build_compiler_cmdline(const _source* source, str objFilePath, _cmdl
 
 	pathBuffer.len = 0;
 	_check(_assemble_source_path(source, &pathBuffer));
-	_check(_cmdline_add_arg(_str(pathBuffer.data, pathBuffer.len), cmdLine));
+	_check(_cmdline_add_arg(_make_str(pathBuffer.data, pathBuffer.len), cmdLine));
 	return 0;
 }
 
@@ -2446,7 +2456,7 @@ static int _cmdline_add_object_files(Target target, _cmdlinebuffer* cmdLine) {
 
 		pathBuffer.len = 0;
 		_check(_make_source_filepath(source, ObjectFile, &pathBuffer));
-		_check(_cmdline_add_arg(_str(pathBuffer.data, pathBuffer.len), cmdLine));
+		_check(_cmdline_add_arg(_make_str(pathBuffer.data, pathBuffer.len), cmdLine));
 	}
 
 	return 0;
@@ -2495,8 +2505,8 @@ static int _build_librarian_cmdline(Target target, _cmdlinebuffer* cmdLine) {
 	_check(_cmdline_append_arg(_str(pathBuffer.data, pathBuffer.len), cmdLine));
 #else
 	/* ar adds to an existing archive, which would keep the objects of removed sources */
-	_check(_delete_file(_str(pathBuffer.data, pathBuffer.len)));
-	_check(_cmdline_add_arg(_str(pathBuffer.data, pathBuffer.len), cmdLine));
+	_check(_delete_file(_make_str(pathBuffer.data, pathBuffer.len)));
+	_check(_cmdline_add_arg(_make_str(pathBuffer.data, pathBuffer.len), cmdLine));
 #endif
 
 	return _cmdline_add_object_files(target, cmdLine);
@@ -2562,7 +2572,7 @@ static int _build_linker_cmdline(Target target, _cmdlinebuffer* cmdLine) {
 		_check(_cmdline_add_arg(_s("-Wl,-soname,"), cmdLine)); /* Name that is recorded in what links the library */
 	#endif
 
-		_check(_cmdline_append_arg(_file_basename(_file_without_path(_cstr(target->name))), cmdLine));
+		_check(_cmdline_append_arg(_target_file_basename(_cstr(target->name), target->type), cmdLine));
 		_check(_cmdline_append_arg(_artifact_file_ext(SharedLibrary), cmdLine));
 #else
 		_check(_cmdline_add_arg(_s("--shared"), cmdLine));
@@ -2588,7 +2598,7 @@ static int _build_linker_cmdline(Target target, _cmdlinebuffer* cmdLine) {
 
 	pathBuffer.len = 0;
 	_check(_make_target_filepath(_cstr(target->name), target->type, &pathBuffer));
-	_check(_cmdline_append_arg(_str(pathBuffer.data, pathBuffer.len), cmdLine));
+	_check(_cmdline_append_arg(_make_str(pathBuffer.data, pathBuffer.len), cmdLine));
 
 	return 0;
 }
@@ -2606,7 +2616,7 @@ static int _build_linker_cmdline(Target target, _cmdlinebuffer* cmdLine) {
 		_target->compileOpt.option_name = option_value; \
 	} while((void)0,0)
 
-static int _add_flags_callback(str flag, void* userData, int line, const char* file) {
+static int _add_flags_callback(_str flag, void* userData, int line, const char* file) {
 	_cmdlinebuffer* cmdLine = (_cmdlinebuffer*)userData;
 	(void)line;
 	(void)file;
@@ -2652,7 +2662,7 @@ static int _add_flags_callback(str flag, void* userData, int line, const char* f
  * Appends a path from a project file to a command line as the rest of the current argument. Relative paths are
  * relative to the project file's directory. The path is assembled first so it is quoted as a whole, if at all.
  */
-static int _cmdline_append_project_path(str path, _cmdlinebuffer* cmdLine) {
+static int _cmdline_append_project_path(_str path, _cmdlinebuffer* cmdLine) {
 	_pathbuffer pathBuffer;
 
 	pathBuffer.len = 0;
@@ -2662,10 +2672,10 @@ static int _cmdline_append_project_path(str path, _cmdlinebuffer* cmdLine) {
 
 	_check(_path_append_raw(path, &pathBuffer));
 
-	return _cmdline_append_arg(_str(pathBuffer.data, pathBuffer.len), cmdLine);
+	return _cmdline_append_arg(_make_str(pathBuffer.data, pathBuffer.len), cmdLine);
 }
 
-static int _add_include_paths_callback(str includePath, void* userData, int line, const char* file) {
+static int _add_include_paths_callback(_str includePath, void* userData, int line, const char* file) {
 	_cmdlinebuffer* cmdLine = (_cmdlinebuffer*)userData;
 	(void)line;
 	(void)file;
@@ -2690,7 +2700,7 @@ static int _add_include_paths_callback(str includePath, void* userData, int line
 		_check(_parse_list(path_list, _add_include_paths_callback, &_target->compileOpt._flags, __LINE__, __FILE__)); \
 	} while((void)0,0)
 
-static int _add_defines_callback(str defineStr, void* userData, int line, const char* file) {
+static int _add_defines_callback(_str defineStr, void* userData, int line, const char* file) {
 	_cmdlinebuffer* cmdLine = (_cmdlinebuffer*)userData;
 	(void)line;
 	(void)file;
@@ -2747,7 +2757,7 @@ static int _add_defines_callback(str defineStr, void* userData, int line, const 
 		_check(_parse_list(flag_list, _add_flags_callback, &_target->linkOpt._libFlags, __LINE__, __FILE__)); \
 	} while((void)0,0)
 
-static int _target_lib_path(str libPath, _cmdlinebuffer* cmdLine) {
+static int _target_lib_path(_str libPath, _cmdlinebuffer* cmdLine) {
 #ifdef COMPILER_MSVC
 	_check(_cmdline_add_arg(_s("/LIBPATH:"), cmdLine));
 #else
@@ -2757,7 +2767,7 @@ static int _target_lib_path(str libPath, _cmdlinebuffer* cmdLine) {
 	return _cmdline_append_project_path(libPath, cmdLine);
 }
 
-static int _target_link_lib(str libName, _cmdlinebuffer* cmdLine) {
+static int _target_link_lib(_str libName, _cmdlinebuffer* cmdLine) {
 	if(libName.len > 0) {
 #ifdef COMPILER_MSVC
 		_check(_cmdline_add_arg(libName, cmdLine));
@@ -2867,12 +2877,12 @@ static int _target_link(Target target, Target linkedTarget, int line, const char
 		return 0;
 	}
 #endif
-	_check(_cmdline_add_arg(_str(targetLibDirBuffer.data, targetLibDirBuffer.len), &target->linkOpt._flags));
+	_check(_cmdline_add_arg(_make_str(targetLibDirBuffer.data, targetLibDirBuffer.len), &target->linkOpt._flags));
 
 	return 0;
 }
 
-static int _add_libs_callback(str lib, void* userData, int line, const char* file) {
+static int _add_libs_callback(_str lib, void* userData, int line, const char* file) {
 	Target target     = NONE;
 	Target linkTarget = _find_target(lib);
 	(void)line;
@@ -2905,7 +2915,7 @@ static int _add_libs_callback(str lib, void* userData, int line, const char* fil
 			_check(_parse_list((const char*)library_list_or_target, _add_libs_callback, _target, __LINE__, __FILE__)); \
 	} while((void)0,0)
 
-static int _add_lib_paths_callback(str libPath, void* userData, int line, const char* file) {
+static int _add_lib_paths_callback(_str libPath, void* userData, int line, const char* file) {
 	_cmdlinebuffer* cmdLine = (_cmdlinebuffer*)userData;
 	(void)line;
 	(void)file;
@@ -2948,7 +2958,7 @@ static int _add_lib_paths_callback(str libPath, void* userData, int line, const 
 /*
  * Whether a line of compiler or linker output is a diagnostic worth showing
  */
-static _bool _line_is_diagnostic(str line) {
+static _bool _line_is_diagnostic(_str line) {
 #ifdef COMPILER_MSVC
 	/* cl prints the source file name and link prints informational lines, so the output is never empty. Warnings and errors always contain " warning " or " error " */
 	return _str_contains(line, _s(" warning ")) || _str_contains(line, _s(" error "));
@@ -2961,7 +2971,7 @@ static _bool _line_is_diagnostic(str line) {
 /*
  * Whether a line of compiler output is one of cl's /showIncludes notes. *path receives the included file.
  */
-static _bool _line_is_include_note(str line, str* path) {
+static _bool _line_is_include_note(_str line, _str* path) {
 #ifdef COMPILER_MSVC
 	const str note = _s(MSVC_INCLUDE_NOTE);
 
@@ -3021,8 +3031,8 @@ static void _finish_job_output(void* outputHandle, _bool failed, _filewriter* de
 		atLineStart = true;
 
 		while((lineLen = _filereader_line(&reader, line, sizeof(line), &lineEnd)) >= 0) {
-			const str piece       = _str(line, lineLen);
-			str       includePath = _emptyString;
+			const _str piece       = _make_str(line, lineLen);
+			_str      includePath = _emptyString;
 
 			if(atLineStart)
 				isIncludeLine = _line_is_include_note(piece, &includePath);
@@ -3053,7 +3063,7 @@ static void _finish_job_output(void* outputHandle, _bool failed, _filewriter* de
  */
 static void _finish_compile_job(const _source* source, void* outputHandle, _bool failed) {
 	_pathbuffer pathBuffer;
-	str         depFilePath;
+	_str        depFilePath;
 
 	pathBuffer.len = 0;
 
@@ -3062,7 +3072,7 @@ static void _finish_compile_job(const _source* source, void* outputHandle, _bool
 		return;
 	}
 
-	depFilePath = _str(pathBuffer.data, pathBuffer.len);
+	depFilePath = _make_str(pathBuffer.data, pathBuffer.len);
 
 	if(failed) {
 		_delete_file(depFilePath);
@@ -3146,15 +3156,15 @@ static void _abort_all_jobs(void) {
 
 		if(job->source != NONE) {
 			if(_make_source_filepath(job->source, ObjectFile, &pathBuffer) == 0)
-				_delete_file(_str(pathBuffer.data, pathBuffer.len));
+				_delete_file(_make_str(pathBuffer.data, pathBuffer.len));
 
 			pathBuffer.len = 0;
 
 			if(_source_has_depfile(job->source) && _make_depfile_path(job->source, &pathBuffer) == 0)
-				_delete_file(_str(pathBuffer.data, pathBuffer.len));
+				_delete_file(_make_str(pathBuffer.data, pathBuffer.len));
 		} else if(job->target != NONE) {
 			if(_make_target_filepath(_cstr(job->target->name), job->target->type, &pathBuffer) == 0)
-				_delete_file(_str(pathBuffer.data, pathBuffer.len));
+				_delete_file(_make_str(pathBuffer.data, pathBuffer.len));
 		}
 	}
 
@@ -3257,7 +3267,7 @@ static int _wait_jobs(void) {
 /*
  * Starts the process of job slot _g_jobCount and sets its output handle (and pid)
  */
-static int _start_process(const _cmdlinebuffer* cmdLine, str workingDir, _bool redirectOutput, _job* job) {
+static int _start_process(const _cmdlinebuffer* cmdLine, _str workingDir, _bool redirectOutput, _job* job) {
 #ifdef OS_WINDOWS
 	_wchar              workingDirBuffer[MAX_PATH];
 	_wchar              cmdLineBuffer[MAX_COMMAND_LINE + 1];
@@ -3365,7 +3375,7 @@ static int _start_process(const _cmdlinebuffer* cmdLine, str workingDir, _bool r
 		tempPath.len = 0;
 		_check(_path_add_segment(_cstr(tempDir), &tempPath));
 		_check(_path_append_raw(_s("bldXXXXXX"), &tempPath));
-		_check(_posix_assemble_path(_str(tempPath.data, tempPath.len), tempFile));
+		_check(_posix_assemble_path(_make_str(tempPath.data, tempPath.len), tempFile));
 
 		outputFd = mkstemp(tempFile);
 
@@ -3411,7 +3421,7 @@ static int _start_process(const _cmdlinebuffer* cmdLine, str workingDir, _bool r
 		}
 
 		/* Nothing to do if writing fails too */
-		if(write(2, argv[0], str_len(argv[0]))) {}
+		if(write(2, argv[0], (size_t)str_len(argv[0]))) {}
 		if(write(2, "\n", 1)) {}
 		_exit(127);
 	}
@@ -3427,7 +3437,7 @@ static int _start_process(const _cmdlinebuffer* cmdLine, str workingDir, _bool r
  * Starts a process. source is the source of a compile job (for its dependency file and output), target the target of a
  * link job (marked done when the job finishes), NONE for other jobs.
  */
-static int _add_job(const _cmdlinebuffer* cmdLine, str workingDir, _bool redirectOutput, const _source* source, Target target) {
+static int _add_job(const _cmdlinebuffer* cmdLine, _str workingDir, _bool redirectOutput, const _source* source, Target target) {
 	_job* job;
 
 	/* A log line is only written once it ends, i.e. with the next message. Show what is about to run now. */
@@ -3450,11 +3460,11 @@ static int _add_compile_job(_source* source) {
 	_cmdlinebuffer cmdLine;
 	_pathbuffer    pathBuffer;
 	_filetime      objLastModified;
-	str            objFilePath;
+	_str           objFilePath;
 
 	pathBuffer.len = 0;
 	_check(_make_source_filepath(source, ObjectFile, &pathBuffer));
-	objFilePath = _str(pathBuffer.data, pathBuffer.len);
+	objFilePath = _make_str(pathBuffer.data, pathBuffer.len);
 
 	_get_lastmodified(objFilePath, &objLastModified);
 
@@ -3505,7 +3515,7 @@ static int _add_link_job(Target target) {
 
 			pathBuffer.len = 0;
 			_check(_make_source_filepath(source, ObjectFile, &pathBuffer));
-			_get_lastmodified(_str(pathBuffer.data, pathBuffer.len), &lastModified);
+			_get_lastmodified(_make_str(pathBuffer.data, pathBuffer.len), &lastModified);
 
 			if(_filetime_is_newer(lastModified, target->_lastModified)) {
 				target->_needsLink = true;
@@ -3535,7 +3545,7 @@ static int _add_link_job(Target target) {
 	/* Targets named with a directory are created in a subdirectory of the config directory */
 	pathBuffer.len = 0;
 	_check(_make_target_filepath(_cstr(target->name), target->type, &pathBuffer));
-	_check(_create_directory(_path_without_file(_str(pathBuffer.data, pathBuffer.len)), -1, NONE));
+	_check(_create_directory(_path_without_file(_make_str(pathBuffer.data, pathBuffer.len)), -1, NONE));
 
 	target->_linkState = Linking;
 
@@ -3555,8 +3565,8 @@ static int _install(void) {
 
 	for(i = 0; i < _g_targetCount; ++i) {
 		const Target target = &_g_targets[i];
-		str          installDir;
-		str          installDirBase;
+		_str         installDir;
+		_str         installDirBase;
 		_pathbuffer  artifactPathBuffer;
 		_pathbuffer  installPathBuffer;
 		int          pathLen;
@@ -3594,16 +3604,16 @@ static int _install(void) {
 
 		pathLen = installPathBuffer.len;
 
-		_check(_path_append_raw(_file_without_path(_str(artifactPathBuffer.data, artifactPathBuffer.len)), &installPathBuffer));
-		_check(_copy_file(_str(artifactPathBuffer.data, artifactPathBuffer.len), _str(installPathBuffer.data, installPathBuffer.len), -1, NONE));
+		_check(_path_append_raw(_file_without_path(_make_str(artifactPathBuffer.data, artifactPathBuffer.len)), &installPathBuffer));
+		_check(_copy_file(_make_str(artifactPathBuffer.data, artifactPathBuffer.len), _make_str(installPathBuffer.data, installPathBuffer.len), -1, NONE));
 
 		if(_target_has_linker_pdb(target)) {
 			artifactPathBuffer.len = 0;
 			_check(_make_target_filepath(_cstr(target->name), DebugInformation, &artifactPathBuffer));
 
 			installPathBuffer.len = pathLen;
-			_check(_path_append_raw(_file_without_path(_str(artifactPathBuffer.data, artifactPathBuffer.len)), &installPathBuffer));
-			_check(_copy_file(_str(artifactPathBuffer.data, artifactPathBuffer.len), _str(installPathBuffer.data, installPathBuffer.len), -1, NONE));
+			_check(_path_append_raw(_file_without_path(_make_str(artifactPathBuffer.data, artifactPathBuffer.len)), &installPathBuffer));
+			_check(_copy_file(_make_str(artifactPathBuffer.data, artifactPathBuffer.len), _make_str(installPathBuffer.data, installPathBuffer.len), -1, NONE));
 		}
 	}
 
@@ -3768,8 +3778,7 @@ static int _build(void) {
 	if(_g_jobError != 0)
 		return _g_jobError;
 
-	if(_g_install)
-		_check(_install());
+	_check(_install());
 
 	return 0;
 }
@@ -3794,7 +3803,7 @@ static int _get_exe_path(const char* argv0, char* buffer) {
 #endif
 
 	if(argv0 != NONE) {
-		const str argv0Str = _cstr(argv0);
+		const _str argv0Str = _cstr(argv0);
 
 		if(argv0Str.len < MAX_PATH && _str_contains(argv0Str, _s("/"))) {
 			mem_copy(buffer, argv0, argv0Str.len + 1);
@@ -3808,14 +3817,14 @@ static int _get_exe_path(const char* argv0, char* buffer) {
 
 static int _rebuild_if_needed(const char* srcFile, int argc, char** argv, _bool* didRebuild) {
 	static _pathbuffer tmpBuildDirBuffer;
-	const str          prevBuildDir = _g_buildDir;
+	const _str         prevBuildDir = _g_buildDir;
 	const _buildconfig prevConfig   = _g_config;
 	char               targetNameBuffer[64];
 	Target             target;
 	_source*           source;
 	_targetsourcesdata sourcesData;
-	const str          srcFileName = _file_without_path(_cstr(srcFile));
-	str                targetName  = _file_basename(srcFileName);
+	const _str         srcFileName = _file_without_path(_cstr(srcFile));
+	_str               targetName  = _file_basename(srcFileName);
 #ifdef OS_WINDOWS
 	_wchar             wExePathBuffer[MAX_PATH];
 #else
@@ -3870,12 +3879,12 @@ static int _rebuild_if_needed(const char* srcFile, int argc, char** argv, _bool*
 	tmpBuildDirBuffer.len = 0;
 	_check(_path_add_segment(_g_buildDir, &tmpBuildDirBuffer));
 	_check(_path_add_segment(_s(".tmp"), &tmpBuildDirBuffer));
-	_g_buildDir = _str(tmpBuildDirBuffer.data, tmpBuildDirBuffer.len);
+	_g_buildDir = _make_str(tmpBuildDirBuffer.data, tmpBuildDirBuffer.len);
 	_g_config   = Release;
 
 	if(!_source_up_to_date(source, target->_lastModified)) {
 		_pathbuffer pathBuffer;
-		str         artifactPath;
+		_str        artifactPath;
 #ifdef OS_WINDOWS
 		_wchar      wTmpExePathBuffer[MAX_PATH];
 #endif
@@ -3890,7 +3899,7 @@ static int _rebuild_if_needed(const char* srcFile, int argc, char** argv, _bool*
 
 		pathBuffer.len = 0;
 		_check(_make_target_filepath(targetName, target->type, &pathBuffer));
-		artifactPath = _str(pathBuffer.data, pathBuffer.len);
+		artifactPath = _make_str(pathBuffer.data, pathBuffer.len);
 		_check(_create_directory(_path_without_file(artifactPath), -1, NONE));
 
 #ifdef OS_WINDOWS
@@ -3946,7 +3955,7 @@ static int _rebuild_if_needed(const char* srcFile, int argc, char** argv, _bool*
 			cmdLine.len = 0;
 
 			for(i = 0; i < argc; ++i) {
-				const str argStr = _cstr(argv[i]);
+				const _str argStr = _cstr(argv[i]);
 
 #ifdef OS_POSIX
 				/* The program may have been started through the PATH, the path that was found works from every directory */
@@ -4158,7 +4167,7 @@ static int _parse_args(int argc, char** argv) {
 				}
 			case '-':
 				{
-					const str argStr = _cstr(arg);
+					const _str argStr = _cstr(arg);
 
 					if(_str_ieq(argStr, _s("--debug"))) {
 						_g_config = Debug;
@@ -4171,9 +4180,6 @@ static int _parse_args(int argc, char** argv) {
 						break;
 					} else if(_str_ieq(argStr, _s("--clean"))) {
 						_g_incremental = false;
-						break;
-					} else if(_str_ieq(argStr, _s("--install"))) {
-						_g_install = true;
 						break;
 					}
 				}
