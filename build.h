@@ -594,7 +594,7 @@ _import int _winapi MultiByteToWideChar(_uint CodePage, _ulong dwFlags, const ch
 _import int _winapi WideCharToMultiByte(_uint CodePage, _ulong dwFlags, const _wchar* lpWideCharStr, int cchWideChar, char* lpMultiByteStr, int cbMultiByte, const char* lpDefaultChar, int* lpUsedDefaultChar);
 #endif
 
-static int _win32_assemble_path(str path, _wchar* buffer) {
+static int _win32_assemble_path(_str path, _wchar* buffer) {
 	int len;
 
 	if(path.len <= 0) {
@@ -1508,7 +1508,7 @@ static int _path_append_build_rel(_str path, _pathbuffer* buffer) {
 		} else {
 #ifdef OS_WINDOWS
 			_check(_path_append_raw(_s("__"), buffer));
-			_check(_path_add_segment(_str(path.data, 1), buffer)); /* Drive letter */
+			_check(_path_add_segment(_make_str(path.data, 1), buffer)); /* Drive letter */
 			path.data += 2;
 			path.len  -= 2;
 #else
@@ -2109,7 +2109,7 @@ static _str _librarian_executable(void) {
 
 static void _log_cmdline(const _cmdlinebuffer* cmdLine) {
 #ifdef OS_WINDOWS
-	_log_msg(_str(cmdLine->buffer, cmdLine->len), -1, NONE);
+	_log_msg(_make_str(cmdLine->buffer, cmdLine->len), -1, NONE);
 #else
 	const char* arg = cmdLine->buffer;
 	const char* end = cmdLine->buffer + cmdLine->len;
@@ -2349,7 +2349,7 @@ static int _cmdline_add_compile_options(const _source* source, const _compileopt
 			_check(_cmdline_add_arg(_s("/Fd"), cmdLine));
 			pathBuffer.len = 0;
 			_check(_make_source_filepath(source, DebugInformation, &pathBuffer));
-			_check(_cmdline_append_arg(_str(pathBuffer.data, pathBuffer.len), cmdLine));
+			_check(_cmdline_append_arg(_make_str(pathBuffer.data, pathBuffer.len), cmdLine));
 		}
 #else
 		_check(_cmdline_add_arg(_s("-g"), cmdLine));
@@ -2502,7 +2502,7 @@ static int _build_librarian_cmdline(Target target, _cmdlinebuffer* cmdLine) {
 
 #ifdef COMPILER_MSVC
 	_check(_cmdline_add_arg(_s("/OUT:"), cmdLine));
-	_check(_cmdline_append_arg(_str(pathBuffer.data, pathBuffer.len), cmdLine));
+	_check(_cmdline_append_arg(_make_str(pathBuffer.data, pathBuffer.len), cmdLine));
 #else
 	/* ar adds to an existing archive, which would keep the objects of removed sources */
 	_check(_delete_file(_make_str(pathBuffer.data, pathBuffer.len)));
@@ -2588,7 +2588,7 @@ static int _build_linker_cmdline(Target target, _cmdlinebuffer* cmdLine) {
 
 		pathBuffer.len = 0;
 		_check(_make_target_filepath(_cstr(target->name), DebugInformation, &pathBuffer));
-		_check(_cmdline_append_arg(_str(pathBuffer.data, pathBuffer.len), cmdLine));
+		_check(_cmdline_append_arg(_make_str(pathBuffer.data, pathBuffer.len), cmdLine));
 	}
 
 	_check(_cmdline_add_arg(_s("/OUT:"), cmdLine));
@@ -2872,7 +2872,7 @@ static int _target_link(Target target, Target linkedTarget, int line, const char
 	 */
 #ifdef OS_WINDOWS
 	if(linkedTarget->type != StaticLibrary) {
-		_check(_target_lib_path(_path_without_file(_str(targetLibDirBuffer.data, targetLibDirBuffer.len)), &target->linkOpt._flags));
+		_check(_target_lib_path(_path_without_file(_make_str(targetLibDirBuffer.data, targetLibDirBuffer.len)), &target->linkOpt._flags));
 		_check(_target_link_lib(_cstr(linkedTarget->name), &target->linkOpt._flags));
 		return 0;
 	}
@@ -2973,7 +2973,7 @@ static _bool _line_is_diagnostic(_str line) {
  */
 static _bool _line_is_include_note(_str line, _str* path) {
 #ifdef COMPILER_MSVC
-	const str note = _s(MSVC_INCLUDE_NOTE);
+	const _str note = _s(MSVC_INCLUDE_NOTE);
 
 	if(!_str_prefix(line, note))
 		return false;
@@ -3325,7 +3325,7 @@ static int _start_process(const _cmdlinebuffer* cmdLine, _str workingDir, _bool 
 			CloseHandle(outputFile);
 
 		_log_err(_s("Failed to start process '"), -1, NONE);
-		_log_raw(_str(cmdLine->buffer, cmdLine->len));
+		_log_raw(_make_str(cmdLine->buffer, cmdLine->len));
 		_log_raw(_s("'"));
 		return (int)GetLastError();
 	}
@@ -3909,11 +3909,11 @@ static int _rebuild_if_needed(const char* srcFile, int argc, char** argv, _bool*
 		 */
 
 		_check(_path_append_raw(_s(".old"), &pathBuffer));
-		_check(_win32_assemble_path(_str(pathBuffer.data, pathBuffer.len), wTmpExePathBuffer));
+		_check(_win32_assemble_path(_make_str(pathBuffer.data, pathBuffer.len), wTmpExePathBuffer));
 
 		if(!MoveFileExW(wExePathBuffer, wTmpExePathBuffer, 0x1 | 0x8)) { /* MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH */
 			_log_err(_s("Failed to move to temporary file: "), -1, NONE);
-			_log_raw(_str(pathBuffer.data, pathBuffer.len));
+			_log_raw(_make_str(pathBuffer.data, pathBuffer.len));
 			return (int)GetLastError();
 		}
 
@@ -3921,7 +3921,7 @@ static int _rebuild_if_needed(const char* srcFile, int argc, char** argv, _bool*
 			/* Restore the old executable so the build program can still be run after fixing the error */
 			if(!MoveFileExW(wTmpExePathBuffer, wExePathBuffer, 0x1 | 0x8)) { /* MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH */
 				_log_err(_s("Failed to restore build executable from "), -1, NONE);
-				_log_raw(_str(pathBuffer.data, pathBuffer.len));
+				_log_raw(_make_str(pathBuffer.data, pathBuffer.len));
 			}
 
 			return 1;
@@ -4014,9 +4014,9 @@ static int _rebuild_if_needed(const char* srcFile, int argc, char** argv, _bool*
 
 #define include_project(project_identifier) \
 	do { \
-		int       project_identifier ## _main(int argc, char** argv); \
-		const str _prevProjectFileDir    = _g_projectFileDir; \
-		const str _prevCurrentProjectDir = _g_currentProjectDir; \
+		int        project_identifier ## _main(int argc, char** argv); \
+		const _str _prevProjectFileDir    = _g_projectFileDir; \
+		const _str _prevCurrentProjectDir = _g_currentProjectDir; \
 		_check(project_identifier ## _main(argc, argv)); \
 		_g_projectFileDir    = _prevProjectFileDir; \
 		_g_currentProjectDir = _prevCurrentProjectDir; \
